@@ -1,0 +1,21 @@
+# HarmonyOS / DevEco / Hvigor build & cache artifacts
+.hvigor/
+.idea/
+.deveco/
+.cxx/
+build/
+oh_modules/
+**/oh_modules/
+**/build/
+**/.cxx/
+**/BuildProfile.ets
+*.har
+*.hap
+*.app
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

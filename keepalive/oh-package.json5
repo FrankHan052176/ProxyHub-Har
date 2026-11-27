@@ -1,0 +1,11 @@
+{
+  "name": "@proxyhub/keepalive",
+  "version": "1.1.0",
+  "description": "Third-party HarmonyOS app background keep-alive HAR (DATA_TRANSFER + LiveView progress refresh + adaptive loopback traffic floor + VirtualTunBridge)",
+  "main": "Index.ets",
+  "author": "ProxyHub",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "libproxyhub_vtun.so": "file:./src/main/cpp/types/libproxyhub_vtun"
+  }
+}

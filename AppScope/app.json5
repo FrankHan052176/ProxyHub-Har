@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "com.proxyhub.keepalive.har",
+    "vendor": "ProxyHub",
+    "versionCode": 1010000,
+    "versionName": "1.1.0",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}
