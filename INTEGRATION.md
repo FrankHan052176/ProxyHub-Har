@@ -1,6 +1,6 @@
 # ProxyHub 三方 App 快速接入指南（HarmonyOS API 26+）
 
-本文档面向需要接入 **ProxyHub** 的三方 HarmonyOS Stage 应用开发者。通过引入 `@proxyhub/keepalive` HAR，三方 App 无需硬编码端口、无需向 ProxyHub 预先申请白名单，即可在 **5 分钟内** 完成：
+本文档面向需要接入 **ProxyHub** 的三方 HarmonyOS Stage 应用开发者。通过引入 `@proxyhub/keepalive` HAR，三方 App 无需硬编码端口、无需向 ProxyHub 预先申请白名单，即可完成：
 
 1. **自动发现 ProxyHub 实时端口**：通过 HarmonyOS 26+ `DataShare`（`SHARED_CONFIG`, `allowList: ['all']`）自动读取 `datashareproxy://top.frankhan.proxyhub/proxyhub/endpoint`；
 2. **两种代理上游接入模式**：
@@ -9,7 +9,7 @@
 3. **两种防回环模式（`bypassMode`）与零 VPN 重启**：支持默认的 `'blocked_app'` 与自保护 `'self_protect'`（配合 HarmonyOS NDK `OH_NetConn_BindSocket` 绑定物理网卡，实现客户端接入/断连时 ProxyHub VPN **零重启**）；
 4. **注册路由表、DNS 上游、DNS 规则与优先级**：支持固定 `0.0.0.0/0` 零重启路由分发、MagicDNS / 自定义 DNS（`suffix` 委派至 `127.0.0.1:<port>` 与 `L3_TUN` 内部上游 DNS 转发），并支持运行期动态 `upsertDnsRules` / `removeDnsRules`；
 5. **心跳租约与自动撤回**：默认 `20s` 心跳 / `75s` 租约超时，停止发送心跳或主动断开连接后，ProxyHub 自动撤回该 App 注入的全部路由与 DNS 规则；
-6. **非 PC 商用机后台低功耗保活**：内置 `DATA_TRANSFER` 长时任务 + `< 10 min` 实况窗进度刷新 + 30s 半窗自适应回环补流 + L3 流量自动计入，并支持 `onAppBackground()` / `onAppForeground()` 抑制后台冗余 UI 回调与 `heartbeat_ack` 零 `JSON.parse()` 快路径（已在 MatePad 7.0.0.111 息屏放电 11 分钟实测通过）。
+6. **前后台低功耗生命周期**：支持成对调用 `onAppBackground()` / `onAppForeground()`，退后台期间抑制冗余 UI 状态刷新、切回前台即时同步最新连接状态。
 
 ---
 
@@ -60,12 +60,11 @@ HAR 已内置声明 `ohos.permission.INTERNET` 与 `ohos.permission.KEEP_BACKGRO
 
 ### 工作原理说明
 
-1. **标准 `int tunFd` 语义**：`client.openVirtualTun()` 在 Native C++ 层创建 `AF_UNIX` `SOCK_DGRAM` socketpair，并返回标准 POSIX 文件描述符 `tunFd`（可直接 `read()` / `write()` / `poll()` / `epoll()` 完整 L3 IP 包），后台 C++ 线程通过 `127.0.0.1` UDP（4 字节大端 `sessionToken` 帧头 + 4 字节 30s 动态保活 Hello）与 ProxyHub 的 `TunEngine` 双向桥接；未绑定远端端口时线程在 `poll(-1)` 完全休眠，`rebindRemote()` / `close()` 通过 `wakeupPipe` 立即唤醒。
+1. **标准 `int tunFd` 语义**：`client.openVirtualTun()` 在 Native C++ 层创建 `AF_UNIX` `SOCK_DGRAM` socketpair，并返回标准 POSIX 文件描述符 `tunFd`（可直接 `read()` / `write()` / `poll()` / `epoll()` 完整 L3 IP 包），后台 C++ 线程通过 `127.0.0.1` UDP（4 字节大端 `sessionToken` 帧头）与 ProxyHub 的 `TunEngine` 双向桥接；未绑定远端端口时线程在 `poll(-1)` 完全休眠，`rebindRemote()` / `close()` 通过 `wakeupPipe` 立即唤醒。
 2. **`tunIp` SNAT / DNAT 地址映射**：三方 App 可通过 `upstream.tunIp` 声明自己的虚拟网段地址（如 `'10.144.144.2'`）；ProxyHub `TunEngine` 会在系统物理 TUN 与虚拟 L3 会话之间完成无状态 1:1 SNAT/DNAT 转换（发往三方引擎的报文源地址映射为 `clientTunIp`，回包目的地址还原为设备真实 TUN IP），三方引擎内部看到的就是自己配置的 `tunIp`，无需修改对端组网协议。
 3. **双向 ICMP / `ping` 支持**：设置 `respondIcmp: true` 后，不仅支持设备端 `ping` 虚拟网段对端，也支持远端节点反向 `ping` 本机 `tunIp`，ICMP Echo Request / Reply 沿 L3 隧道双向透传。
 4. **L3 入站 TCP 本地回环转发（`inboundLocalProxy: true`）**：当远端对等节点主动连接本机虚拟 IP 的本地 TCP 服务（如鸿蒙无线调试 `hdcd`、本地文件共享/SSH/HTTP 服务等）时，普通系统服务进程（如 `shell` UID 2000）可能被系统 VPN 路由隔离导致回包无法经 `vpn-tun` 返回；开启 `upstream.inboundLocalProxy: true`（默认 `false`）后，ProxyHub 会在 `TunEngine` 内部以零额外内存的独立 `lwIP` 网卡自动承接入站纯 `SYN` 流并回环转发至 `127.0.0.1:<dstPort>`，同时自动放行本机出站回包并硬阻断端口 `0`、ProxyHub 控制面 WebSocket 端口与 L3 UDP 交换端口。
-5. **断线热重绑（`l3_tun_ready`）**：当 ProxyHub VPN 启动或异常重启分配了新的 `udpPort` / `sessionToken` 时，ProxyHub 会推送 `{"type":"l3_tun_ready","l3Tun":{...}}`，`ProxyHubClient` 会自动调用底层 `rebindRemote()` 并立即唤醒发送 4 字节 Hello 握手，**三方引擎持有的 `tunFd` 无需关闭或重建**。
-6. **后台保活流量联动**：心跳定时器会自动采集 `VirtualTunBridge` 的 `rxBytes + txBytes` 增量并按 1 秒桶聚合计入 `reportBusinessBytes()`，L3 隧道有真实流量时自动停止空闲补流并省略空 `pad` 字段。
+5. **断线热重绑（`l3_tun_ready`）**：当 ProxyHub VPN 启动或异常重启分配了新的 `udpPort` / `sessionToken` 时，ProxyHub 会推送 `{"type":"l3_tun_ready","l3Tun":{...}}`，`ProxyHubClient` 会自动调用底层 `rebindRemote()` 并立即唤醒完成会话重绑，**三方引擎持有的 `tunFd` 无需关闭或重建**。
 
 ### 完整可复制示例（`l3_tun`）
 
@@ -124,11 +123,9 @@ export class MyL3VpnConnector {
         ]
       },
 
-      keepAliveEnabled: true,
       notification: {
         title: '虚拟组网运行中',
-        fileName: 'L3 TUN 已连接 ProxyHub',
-        refreshIntervalMs: 120000
+        fileName: 'L3 TUN 已连接 ProxyHub'
       },
 
       onEvent: (ev: ProxyHubClientEvent): void => {
@@ -153,12 +150,12 @@ export class MyL3VpnConnector {
     await this.client.start();
   }
 
-  /** 务必在宿主 UIAbility.onBackground() 中调用，抑制后台期间的常规心跳/实况窗 UI 快照唤醒 */
+  /** 建议在宿主 UIAbility.onBackground() 中调用，抑制后台期间的冗余 UI 快照回调 */
   onBackground(): void {
     this.client?.onAppBackground();
   }
 
-  /** 务必在宿主 UIAbility.onForeground() 中调用，恢复前台状态通知并在需要时补申 DATA_TRANSFER 任务 */
+  /** 建议在宿主 UIAbility.onForeground() 中调用，恢复前台状态通知 */
   onForeground(): void {
     this.client?.onAppForeground();
   }
@@ -184,7 +181,7 @@ export class MyL3VpnConnector {
 
 ---
 
-## 4. SOCKS5 模式接入（五步快速接入，零端口硬编码）
+## 4. SOCKS5 模式接入（零端口硬编码）
 
 ```ts
 import common from '@ohos.app.ability.common';
@@ -258,13 +255,9 @@ export class MyProxyConnector {
         ]
       },
 
-      // 7) 商用机 DATA_TRANSFER 实况窗配置（刷新周期严格 < 10 min，建议 60s~180s）
-      //    若三方 App 运行在 PC / 平板电脑模式且已自带系统托盘保活，可传 keepAliveEnabled: false 跳过长时任务
-      keepAliveEnabled: true,
       notification: {
-        title: 'MyCorpProxy 隧道运行中',
-        fileName: '已接入 ProxyHub 策略路由',
-        refreshIntervalMs: 120000
+        title: 'MyCorpProxy 运行中',
+        fileName: '已接入 ProxyHub 策略路由'
       },
 
       onEvent: (ev: ProxyHubClientEvent): void => {
@@ -275,7 +268,7 @@ export class MyProxyConnector {
       }
     });
 
-    // 自动执行：启动 DATA_TRANSFER 实况窗 -> DataShare 发现端口 -> 连接 WebSocket -> 注册路由与 DNS -> 启动心跳
+    // 自动执行：DataShare 发现端口 -> 连接 WebSocket -> 注册路由与 DNS -> 启动心跳
     await this.client.start();
   }
 
@@ -313,12 +306,7 @@ export class MyProxyConnector {
     await this.client.removeDnsRules([ruleId]);
   }
 
-  /** 若宿主有真实代理流量，定期上报字节数可让空闲补流自动降为 0 */
-  onProxyBytesTransferred(bytes: number): void {
-    this.client?.reportBusinessBytes(bytes);
-  }
-
-  /** 主动断开：发送 unregister 立即撤回全部路由与 DNS 规则，并停止后台任务 */
+  /** 主动断开：发送 unregister 立即撤回全部路由与 DNS 规则 */
   async disconnect(): Promise<void> {
     if (this.client !== undefined) {
       await this.client.stop();
@@ -352,16 +340,16 @@ const unwatch = await watchProxyHubEndpoint((next) => {
 | 维度 | 生效规则 |
 | --- | --- |
 | **防回环模式（`bypassMode`）** | `'blocked_app'`（默认）会将 `clientId` 加入 `VpnConfig.blockedApplications`，客户端上下线会触发 VPN 重建；`'self_protect'` 表示客户端已自行保护底层出站 socket（如调用 HarmonyOS NDK `OH_NetConn_BindSocket` 绑定物理默认网络），ProxyHub 不再将其加入 `blockedApplications`，实现 **零 VPN 重启**。 |
-| **固定 `0.0.0.0/0` 零重启路由** | 当存在 `0.0.0.0/0` 默认路由（或 `vpnCidrs` 保持恒定）且客户端采用 `bypassMode: 'self_protect'` 时，系统 `VpnConfig` 的路由与绕过列表签名在客户端增删或策略变更时保持不变，ProxyHub 仅通过 `PolicyTable::updateFromText()` 将新路由与 DNS 规则热推送到 C++ `TunEngine`，全程 **零 TUN 重建、零断流**。 |
+| **固定 `0.0.0.0/0` 零重启路由** | 当存在 `0.0.0.0/0` 默认路由且客户端采用 `bypassMode: 'self_protect'` 时，系统 `VpnConfig` 的路由与绕过列表签名在客户端增删或策略变更时保持不变，ProxyHub 仅通过 `PolicyTable::updateFromText()` 将新路由与 DNS 规则热推送到 C++ `TunEngine`，全程 **零 TUN 重建、零断流**。 |
 | **路由匹配** | 按 `(priority DESC, prefixLength DESC)` 裁决；高优先级 App 优先，同优先级按 CIDR 最长前缀匹配（`/32 > /24 > /16 > /0`）；未命中走物理网卡直连。 |
 | **DNS 规则匹配** | 按 `(priority DESC, matchRank DESC, patternLength DESC)` 裁决（`exact > suffix > keyword`）；内置规则优先级为 `0`，三方 App 传入 `priority > 0` 即可覆盖内置规则。 |
 | **MagicDNS / 自定义 DNS** | 支持两种模式：① `suffix` 委派至本地回环端口（如 `{ match: 'suffix', pattern: 'et.net', action: 'upstream', dnsServer: '127.0.0.1:<port>' }`），由三方本地 MagicDNS 解析器直接应答；② `L3_TUN` 内部上游转发（`dnsServer` 设为虚拟网段内网 DNS 如 `10.144.144.1:53` 且该网段路由为 `proxy`），由 ProxyHub 转发至虚拟网内部 DNS 或经 `L3_TUN` 隧道完成解析。 |
 | **默认 DNS 上游** | 未命中具体 DNS 规则时，使用当前最高优先级在线 App 提供的 `dns.servers`，否则回退到 ProxyHub 默认上游（`223.5.5.5:53`、`119.29.29.29:53`）。 |
-| **L3 TUN 会话重绑** | ProxyHub VPN 重启或切换 `udpPort` 时推送 `l3_tun_ready`，`ProxyHubClient` 自动重绑底层 UDP 目标并唤醒工作线程发送 4 字节 `[sessionToken]` Hello 握手，三方持有的 `tunFd` 保持不断开。 |
+| **L3 TUN 会话重绑** | ProxyHub VPN 重启或切换 `udpPort` 时推送 `l3_tun_ready`，`ProxyHubClient` 自动重绑底层 UDP 目标并唤醒工作线程完成重连，三方持有的 `tunFd` 保持不断开。 |
 | **L3 入站 TCP 本地转发** | 开启 `upstream.inboundLocalProxy: true` 时，发往 `clientTunIp` 的入站纯 `SYN` TCP 连接将自动转接至 `127.0.0.1:<dstPort>`（默认关闭；自动阻断端口 `0`、ProxyHub 控制端口与 L3 UDP 端口；策略撤回或关闭开关时立即 `RST` 清理活跃连接）。 |
 | **主动断连撤回** | 调用 `client.stop()` 发送 `unregister`，ProxyHub 立即撤回该客户端全部路由、DNS 上游与 DNS 规则，并热推送到 C++ TUN 引擎，同时停止 `VirtualTunBridge` 后台线程。 |
 | **异常断开撤回** | 三方进程崩溃、被强杀或 WebSocket 断开时，ProxyHub 在 `close` 回调中立即撤回其全部规则。 |
-| **心跳超时撤回** | 即使 TCP 连接未断开，只要超过 `heartbeatTimeoutMs` 未收到 `heartbeat`，ProxyHub 的 3s 租约看门狗将自动撤回该客户端全部规则。 |
+| **心跳超时撤回** | 即使 TCP 连接未断开，只要超过 `heartbeatTimeoutMs` 未收到 `heartbeat`，ProxyHub 的租约看门狗将自动撤回该客户端全部规则。 |
 
 ### 6.1 `bypassMode: 'self_protect'` 与 `OH_NetConn_BindSocket` 零重启说明
 
@@ -403,18 +391,16 @@ await client.updatePolicy(
 );
 ```
 
-### 6.3 前后台生命周期与低唤醒优化（`onAppBackground()` + `onAppForeground()`）
+### 6.3 前后台生命周期（`onAppBackground()` + `onAppForeground()`）
 
 在 `UIAbility.onBackground()` 中调用 `client.onAppBackground()`，在 `UIAbility.onForeground()` 中调用 `client.onAppForeground()`：
-- **后台期**：`ProxyHubClient` 与 `ProxyKeepAliveManager` 切换为低唤醒模式——跳过每次心跳发送与 `liveview_refreshed` 的 `onStateChange` UI 快照推送；`heartbeat_ack` 走 `{"type":"heartbeat_ack"` 字符串前缀快路径，完全跳过 10 KB `JSON.parse()` 对象分配；字节采样按 1 秒桶聚合并即时淘汰过期样本；`VirtualTunBridge` 未绑定远端时在 `poll(-1)` 完全休眠，绑定后按 30s 周期发送 Hello 保活（远低于 ProxyHub 120s 空闲超时）。
-- **切回前台**：`onAppForeground()` 恢复 UI 通知、立刻触发一次 `onStateChange` 让界面同步最新连接/计数状态，并在 `DATA_TRANSFER` 被系统延后或取消时自动补申。
+- **后台期**：跳过常规心跳回执导致的冗余 `onStateChange` UI 推送，减少不必要的 ArkUI 唤醒；`VirtualTunBridge` 未绑定远端时在 `poll(-1)` 完全休眠。
+- **切回前台**：`onAppForeground()` 恢复 UI 通知并立刻触发一次 `onStateChange` 同步最新连接状态。
 
 ---
 
 ## 7. 常见问题排查
 
 - **`未发现 ProxyHub 共享配置 (datashareproxy://.../proxyhub/endpoint)`**：ProxyHub 尚未启动，或传入的 `hubBundleName` 与实际安装的 ProxyHub 包名不一致。
-- **`DATA_TRANSFER 暂未拉起 (keepalive_deferred)`**：若应用在后台启动 `client.start()` 被系统限制拉起长时任务，请确保在 `UIAbility.onForeground()` 中调用 `client.onAppForeground()`，切回前台时将自动补申。
 - **`l3_tun` 模式下 `tunFd` 生命周期归属**：`closeVirtualTun(false)`（`stop()` 默认行为）只关闭桥接线程与内部 UDP socket，不强行关闭调用方持有的 `tunFd`，防止三方 C/Rust/Go VPN 引擎在清理时重复 `close()`；若调用方自身不会关闭 `tunFd`，请显式调用 `client.closeVirtualTun(true)`。
-- **息屏心跳误超时**：HarmonyOS 息屏深度睡眠会拉长 JS 定时器（实测 `15s` 可能拉长至 `~35s`），建议保持默认 `heartbeatIntervalMs: 20000`、`heartbeatTimeoutMs: 75000`（不低于 45s）；系统按 60s 周期检测 `>= 16,000 B` UID 流量，30s 半窗 + 10 KB 往返补流可确保即使定时器拉长 1.5–2 倍仍稳定留存。
-- **实况窗刷新周期**：严格限制在 `15_000..300_000 ms`（默认 `120_000 ms`），即使息屏定时器拉长 2 倍也远低于 ANS 10 分钟通知超时上限。
+- **息屏心跳超时**：HarmonyOS 息屏深度睡眠会拉长 JS 定时器，建议保持默认 `heartbeatIntervalMs: 20000`、`heartbeatTimeoutMs: 75000`（不低于 `45000` ms）。
