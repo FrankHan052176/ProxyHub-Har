@@ -9,35 +9,89 @@ import {
   DiscoveredHubEndpoint,
   discoverProxyHubEndpoint
 } from './EndpointDiscovery';
-import { ProxyKeepAliveEvent, ProxyKeepAliveSnapshot } from './KeepAliveTypes';
-import { ProxyKeepAliveManager } from './ProxyKeepAliveManager';
+import { BackgroundTaskRunner, BackgroundTaskSnapshot } from './internal/BackgroundTaskRunner';
 import {
   DnsPolicyInput,
   DnsRuleInput,
+  KeepAliveOptions,
+  L3TunConfig,
   L3TunSessionInfo,
   LoopBypassMode,
+  PhysicalNetBearer,
+  PhysicalNetInfo,
+  PolicyPatch,
+  ProtectSocketResult,
+  ProtectStats,
   ProxyHubClientConfig,
   ProxyHubClientEvent,
   ProxyHubClientSnapshot,
+  ResolveHostFamily,
+  ResolveHostResult,
   RouteRuleInput,
-  UpstreamEndpoint,
   VirtualTunBridgeStats
 } from './ProxyHubClientTypes';
 
-interface TrafficRecord {
-  ts: number;
-  bytes: number;
-}
-
 const LOG_DOMAIN: number = 0x1235;
 const LOG_TAG: string = 'ProxyHubClient';
+const DEFAULT_PRIORITY: number = 50;
 const DEFAULT_HEARTBEAT_INTERVAL_MS: number = 20000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS: number = 75000;
-const DEFAULT_WINDOW_MS: number = 30000;
-const DEFAULT_MIN_WINDOW_BYTES: number = 18432;
-const DEFAULT_CHUNK_BYTES: number = 10240;
+const REGISTER_ACK_TIMEOUT_MS: number = 3000;
+const REFRESH_PHYSICAL_NET_TIMEOUT_MS: number = 2000;
+const HEARTBEAT_ACK_MAX_MISSED: number = 3;
+const KEEPALIVE_RETRY_BACKOFF_MS: number[] = [2000, 5000, 15000, 30000];
 const RECONNECT_BACKOFF_MS: number[] = [1000, 2000, 5000, 10000];
 const MAX_ICON_BYTES: number = 65536;
+const MAX_PONG_PAYLOAD_BYTES: number = 65536;
+const ERR_NO_PHYSICAL_NET: number = -1001;
+const ERR_INVALID_PARAM: number = 401;
+
+interface PendingRegisterAck {
+  seq: number;
+  timer: number;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+interface PendingPhysicalNetWaiter {
+  seq: number;
+  timer: number;
+  resolve: (net: PhysicalNetInfo) => void;
+  reject: (err: Error) => void;
+}
+
+export function formatProtectSocketResult(ok: boolean, netId: number, errorCode: number): ProtectSocketResult {
+  if (ok) {
+    return {
+      ok: true,
+      netId: netId,
+      errorCode: 0,
+      message: `ok (netId=${netId})`
+    };
+  }
+  if (errorCode === ERR_NO_PHYSICAL_NET) {
+    return {
+      ok: false,
+      netId: netId,
+      errorCode: errorCode,
+      message: '无可用物理网络（fail-closed，防止回环）'
+    };
+  }
+  if (errorCode === ERR_INVALID_PARAM) {
+    return {
+      ok: false,
+      netId: netId,
+      errorCode: errorCode,
+      message: '无效的 socketFd 参数'
+    };
+  }
+  return {
+    ok: false,
+    netId: netId,
+    errorCode: errorCode,
+    message: `OH_NetConn_BindSocket 失败 (netId=${netId}, code=${errorCode})`
+  };
+}
 
 export class ProxyHubClient {
   private readonly context: common.UIAbilityContext;
@@ -47,23 +101,20 @@ export class ProxyHubClient {
   private readonly iconBase64: string;
   private readonly manualEndpoint: string;
   private readonly hubBundleName: string;
-  private readonly discoveryTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
   private readonly autoReconnect: boolean;
   private readonly keepAliveEnabled: boolean;
-  private readonly floorEnabled: boolean;
-  private readonly floorWindowMs: number;
-  private readonly floorMinBytes: number;
-  private readonly floorChunkBytes: number;
-  private readonly keepAlive: ProxyKeepAliveManager;
-  private readonly padPool: string;
+  private readonly bgTask: BackgroundTaskRunner | undefined;
 
   private activeEndpoint: string = '';
-  private discoveredVia: 'none' | 'manual' | 'datashare_direct' | 'datashare_handshake' = 'none';
+  private discoveredVia: 'none' | 'manual' | 'datashare_direct' = 'none';
   private priority: number;
   private bypassMode: LoopBypassMode;
-  private upstream: UpstreamEndpoint;
+  private tunIp: string;
+  private mtu: number;
+  private respondIcmp: boolean;
+  private inboundLocalProxy: boolean;
   private routes: RouteRuleInput[];
   private dnsServers: string[];
   private dnsRules: DnsRuleInput[];
@@ -77,71 +128,91 @@ export class ProxyHubClient {
   private heartbeatTimer: number = -1;
   private reconnectTimer: number = -1;
   private reconnectAttempts: number = 0;
+  private keepAliveRetryTimer: number = -1;
+  private keepAliveRetryAttempt: number = 0;
   private heartbeatSentCount: number = 0;
   private heartbeatAckCount: number = 0;
+  private pendingHeartbeatAcks: number = 0;
+  private heartbeatInFlight: boolean = false;
+  private reRegisterInFlight: boolean = false;
   private lastAckMessage: string = '';
   private lastError: string = '';
-  private samples: TrafficRecord[] = [];
   private opTail: Promise<void> = Promise.resolve();
 
   private l3TunFd: number = -1;
   private l3TunInfo: L3TunSessionInfo | undefined = undefined;
+  private physicalNet: PhysicalNetInfo | undefined = undefined;
+  private pendingRegisterAck: PendingRegisterAck | undefined = undefined;
+  private pendingPhysicalNetWaiters: Map<number, PendingPhysicalNetWaiter> = new Map<number, PendingPhysicalNetWaiter>();
   private lastVtunTotalBytes: number = 0;
+  private cachedPongLen: number = 0;
+  private cachedPongPayload: string = '';
 
-  constructor(context: common.UIAbilityContext, config: ProxyHubClientConfig) {
+  constructor(context: common.UIAbilityContext, config?: ProxyHubClientConfig) {
+    const cfg: ProxyHubClientConfig = config !== undefined ? config : {};
     this.context = context;
-    this.config = config;
-    this.clientId = config.clientId !== undefined && config.clientId.length > 0
-      ? config.clientId : context.abilityInfo.bundleName;
-    this.displayName = config.displayName.length > 0 ? config.displayName : this.clientId;
-    this.iconBase64 = this.encodeIcon(config.iconBytes, config.iconBase64);
-    this.priority = Math.floor(config.priority);
-    this.bypassMode = config.bypassMode === 'self_protect' ? 'self_protect' : 'blocked_app';
-    this.manualEndpoint = config.endpoint !== undefined ? config.endpoint.trim() : '';
-    this.hubBundleName = config.hubBundleName !== undefined && config.hubBundleName.trim().length > 0
-      ? config.hubBundleName.trim() : DEFAULT_HUB_BUNDLE_NAME;
-    this.discoveryTimeoutMs = config.discoveryTimeoutMs !== undefined
-      ? Math.max(1000, Math.floor(config.discoveryTimeoutMs)) : 5000;
+    this.config = cfg;
+    this.clientId = cfg.clientId !== undefined && cfg.clientId.trim().length > 0
+      ? cfg.clientId.trim() : context.abilityInfo.bundleName;
+    this.displayName = cfg.displayName !== undefined && cfg.displayName.trim().length > 0
+      ? cfg.displayName.trim() : this.clientId;
+    this.iconBase64 = this.encodeIcon(cfg.iconBytes, cfg.iconBase64);
+    this.priority = cfg.priority !== undefined && Number.isFinite(cfg.priority)
+      ? Math.floor(cfg.priority) : DEFAULT_PRIORITY;
+    this.bypassMode = cfg.bypassMode === 'blocked_app' ? 'blocked_app' : 'self_protect';
+    this.manualEndpoint = cfg.endpoint !== undefined ? cfg.endpoint.trim() : '';
+    this.hubBundleName = cfg.hubBundleName !== undefined && cfg.hubBundleName.trim().length > 0
+      ? cfg.hubBundleName.trim() : DEFAULT_HUB_BUNDLE_NAME;
     this.activeEndpoint = this.manualEndpoint;
     this.discoveredVia = this.manualEndpoint.length > 0 ? 'manual' : 'none';
-    this.heartbeatIntervalMs = config.heartbeatIntervalMs !== undefined
-      ? Math.max(3000, Math.floor(config.heartbeatIntervalMs)) : DEFAULT_HEARTBEAT_INTERVAL_MS;
-    this.heartbeatTimeoutMs = config.heartbeatTimeoutMs !== undefined
-      ? Math.max(10000, Math.floor(config.heartbeatTimeoutMs)) : DEFAULT_HEARTBEAT_TIMEOUT_MS;
-    this.autoReconnect = config.autoReconnect !== false;
-    this.keepAliveEnabled = config.keepAliveEnabled !== false;
-    this.floorEnabled = config.trafficFloor?.enabled !== false;
-    this.floorWindowMs = config.trafficFloor?.windowMs !== undefined
-      ? Math.max(10000, Math.floor(config.trafficFloor.windowMs)) : DEFAULT_WINDOW_MS;
-    this.floorMinBytes = config.trafficFloor?.minBytesPerWindow !== undefined
-      ? Math.max(0, Math.floor(config.trafficFloor.minBytesPerWindow)) : DEFAULT_MIN_WINDOW_BYTES;
-    this.floorChunkBytes = config.trafficFloor?.chunkBytes !== undefined
-      ? Math.min(65536, Math.max(256, Math.floor(config.trafficFloor.chunkBytes))) : DEFAULT_CHUNK_BYTES;
-    this.padPool = 'P'.repeat(this.floorChunkBytes);
+    this.heartbeatIntervalMs = cfg.heartbeatIntervalMs !== undefined
+      ? Math.max(3000, Math.floor(cfg.heartbeatIntervalMs)) : DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.heartbeatTimeoutMs = cfg.heartbeatTimeoutMs !== undefined
+      ? Math.max(10000, Math.floor(cfg.heartbeatTimeoutMs)) : DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.autoReconnect = cfg.autoReconnect !== false;
 
-    this.upstream = config.upstream !== undefined
-      ? this.cloneUpstream(config.upstream)
-      : { type: 'direct', host: '127.0.0.1', port: 0 };
-    this.routes = config.routes !== undefined ? this.cloneRoutes(config.routes) : [];
-    this.dnsServers = config.dns !== undefined ? config.dns.servers.slice() : [];
-    this.dnsRules = config.dns !== undefined ? this.cloneDnsRules(config.dns.rules) : [];
+    this.tunIp = cfg.tunIp !== undefined ? cfg.tunIp.trim() : '';
+    this.mtu = cfg.mtu !== undefined && Number.isFinite(cfg.mtu) && cfg.mtu >= 576
+      ? Math.min(9000, Math.floor(cfg.mtu)) : 1500;
+    this.respondIcmp = cfg.respondIcmp !== false;
+    this.inboundLocalProxy = cfg.inboundLocalProxy === true;
+    this.routes = cfg.routes !== undefined ? this.cloneRoutes(cfg.routes) : [];
+    this.dnsServers = cfg.dns !== undefined ? cfg.dns.servers.slice() : [];
+    this.dnsRules = cfg.dns !== undefined ? this.cloneDnsRules(cfg.dns.rules) : [];
 
-    this.keepAlive = new ProxyKeepAliveManager(context, {
-      endpoint: '',
-      notification: config.notification,
-      trafficFloor: { enabled: false },
-      observeSuspend: config.observeSuspend === true,
-      onEvent: (ev: ProxyKeepAliveEvent): void => {
-        this.emit(`keepalive_${ev.type}`, ev.message, ev.code);
-      },
-      onStateChange: (_snap: ProxyKeepAliveSnapshot): void => {
-        this.notifyState();
-      }
-    });
+    const keepAliveOpt: KeepAliveOptions | undefined = this.resolveKeepAliveOptions(cfg.keepAlive);
+    this.keepAliveEnabled = keepAliveOpt !== undefined;
+    if (keepAliveOpt !== undefined) {
+      this.bgTask = new BackgroundTaskRunner(context, {
+        title: keepAliveOpt.title !== undefined && keepAliveOpt.title.trim().length > 0
+          ? keepAliveOpt.title.trim() : `${this.displayName} 运行中`,
+        subtitle: keepAliveOpt.subtitle !== undefined && keepAliveOpt.subtitle.trim().length > 0
+          ? keepAliveOpt.subtitle.trim() : '已接入 ProxyHub',
+        refreshIntervalMs: keepAliveOpt.refreshIntervalMs,
+        observeSuspend: keepAliveOpt.observeSuspend === true,
+        onEvent: (type: string, message: string, code: number, intentionalStop: boolean): void => {
+          this.emit(`keepalive_${type}`, message, code);
+          if (type === 'continuous_task_started') {
+            this.clearKeepAliveRetryTimer();
+            this.keepAliveRetryAttempt = 0;
+          } else if (type === 'continuous_task_cancel') {
+            if (!intentionalStop && this.running && this.keepAliveEnabled) {
+              this.scheduleKeepAliveRetry();
+            }
+          }
+        },
+        onStateChange: (): void => {
+          this.notifyState();
+        }
+      });
+    } else {
+      this.bgTask = undefined;
+    }
   }
 
   getSnapshot(): ProxyHubClientSnapshot {
-    const ka: ProxyKeepAliveSnapshot = this.keepAlive.getSnapshot();
+    const taskSnap: BackgroundTaskSnapshot | undefined = this.bgTask !== undefined
+      ? this.bgTask.getSnapshot() : undefined;
     const vtunStats: VirtualTunBridgeStats = this.getVirtualTunStats();
     const activePort: number = vtunStats.remoteUdpPort > 0
       ? vtunStats.remoteUdpPort
@@ -153,15 +224,16 @@ export class ProxyHubClient {
       running: this.running,
       connected: this.connected,
       registered: this.registered,
+      keepAliveEnabled: this.keepAliveEnabled,
       clientId: this.clientId,
       displayName: this.displayName,
       priority: this.priority,
       bypassMode: this.bypassMode,
       endpoint: this.activeEndpoint,
       discoveredVia: this.discoveredVia,
-      taskState: ka.taskState,
-      notificationPublishCount: ka.notificationPublishCount,
-      notificationFailCount: ka.notificationFailCount,
+      taskState: taskSnap !== undefined ? taskSnap.taskState : 'disabled',
+      notificationPublishCount: taskSnap !== undefined ? taskSnap.notificationPublishCount : 0,
+      notificationFailCount: taskSnap !== undefined ? taskSnap.notificationFailCount : 0,
       heartbeatSentCount: this.heartbeatSentCount,
       heartbeatAckCount: this.heartbeatAckCount,
       routeCount: this.routes.length,
@@ -170,13 +242,17 @@ export class ProxyHubClient {
       l3TunUdpPort: activePort,
       l3TunFd: this.l3TunFd,
       l3SessionToken: activeToken,
+      physicalNetId: this.physicalNet !== undefined ? this.physicalNet.netId : 0,
+      physicalNetBearer: this.physicalNet !== undefined ? this.physicalNet.bearer : 'none',
+      physicalNetValidated: this.physicalNet !== undefined ? this.physicalNet.validated : false,
+      physicalNetEpoch: this.physicalNet !== undefined ? this.physicalNet.epoch : 0,
       lastAckMessage: this.lastAckMessage,
       lastError: this.lastError
     };
   }
 
   /**
-   * Open the native VirtualTunBridge and return a standard POSIX L3 TUN file descriptor (`int tunFd`)
+   * Opens the native VirtualTunBridge and returns a standard POSIX L3 TUN file descriptor (`int tunFd`)
    * bridged over 127.0.0.1 UDP to ProxyHub's TunEngine.
    */
   openVirtualTun(mtu?: number): number {
@@ -186,9 +262,9 @@ export class ProxyHubClient {
       return this.l3TunFd;
     }
     const targetMtu: number = mtu !== undefined && mtu >= 576
-      ? Math.floor(mtu)
-      : (this.upstream.mtu !== undefined && this.upstream.mtu >= 576
-        ? Math.floor(this.upstream.mtu)
+      ? Math.min(9000, Math.floor(mtu))
+      : (this.mtu >= 576
+        ? this.mtu
         : (this.l3TunInfo !== undefined && this.l3TunInfo.mtu >= 576 ? this.l3TunInfo.mtu : 1500));
     const res = vtun.openVirtualTun(targetMtu);
     if (res.tunFd < 0) {
@@ -209,6 +285,117 @@ export class ProxyHubClient {
 
   getL3TunSessionInfo(): L3TunSessionInfo | undefined {
     return this.l3TunInfo;
+  }
+
+  /** Returns the latest authoritative physical network pushed by ProxyHub. */
+  getPhysicalNetwork(): PhysicalNetInfo | undefined {
+    return this.physicalNet !== undefined ? this.clonePhysicalNet(this.physicalNet) : undefined;
+  }
+
+  /**
+   * Synchronously binds `socketFd` to ProxyHub's authoritative physical network (`OH_NetConn_BindSocket`).
+   * Fail-closed: returns `ok: false, errorCode: -1001` when no physical network is known.
+   */
+  protectSocket(socketFd: number): ProtectSocketResult {
+    const raw = vtun.protectSocket(Math.floor(socketFd));
+    return formatProtectSocketResult(raw.ok, raw.netId, raw.errorCode);
+  }
+
+  /**
+   * Protects `socketFd` using the cached authoritative physical network ID; if binding fails due to a
+   * mid-flight network handover or missing netId, requests an immediate refresh over the ProxyHub link
+   * and retries once.
+   */
+  async protectSocketWithRefresh(
+    socketFd: number,
+    timeoutMs: number = REFRESH_PHYSICAL_NET_TIMEOUT_MS
+  ): Promise<ProtectSocketResult> {
+    const first: ProtectSocketResult = this.protectSocket(socketFd);
+    if (first.ok || first.errorCode === ERR_INVALID_PARAM || !this.connected) {
+      return first;
+    }
+    try {
+      await this.refreshPhysicalNetwork(timeoutMs);
+    } catch (_ignored) {
+      return first;
+    }
+    return this.protectSocket(socketFd);
+  }
+
+  /** Returns native socket protector counters and currently cached physical netId. */
+  getProtectStats(): ProtectStats {
+    const raw = vtun.getProtectStats();
+    return {
+      physicalNetId: raw.physicalNetId,
+      epoch: raw.epoch,
+      okCount: raw.okCount,
+      errCount: raw.errCount,
+      lastErrorCode: raw.lastErrorCode
+    };
+  }
+
+  /** Requests ProxyHub over the control link to synchronously re-query the OS physical default network. */
+  async refreshPhysicalNetwork(timeoutMs: number = REFRESH_PHYSICAL_NET_TIMEOUT_MS): Promise<PhysicalNetInfo> {
+    const ws: webSocket.WebSocket | undefined = this.client;
+    if (ws === undefined || !this.connected) {
+      throw new Error('未连接到 ProxyHub');
+    }
+    const clampedTimeout: number = Math.min(10000, Math.max(300, Math.floor(timeoutMs)));
+    const reqSeq: number = this.nextSeq();
+    return await new Promise<PhysicalNetInfo>((resolve, reject): void => {
+      const timer: number = setTimeout((): void => {
+        this.pendingPhysicalNetWaiters.delete(reqSeq);
+        reject(new Error(`刷新物理网络超时 (${clampedTimeout}ms)`));
+      }, clampedTimeout);
+      this.pendingPhysicalNetWaiters.set(reqSeq, {
+        seq: reqSeq,
+        timer: timer,
+        resolve: resolve,
+        reject: reject
+      });
+      this.sendJson({
+        'type': 'refresh_physical_net',
+        'seq': reqSeq,
+        'clientId': this.clientId
+      }).catch((err: BusinessError): void => {
+        const waiter: PendingPhysicalNetWaiter | undefined = this.pendingPhysicalNetWaiters.get(reqSeq);
+        if (waiter !== undefined) {
+          this.pendingPhysicalNetWaiters.delete(reqSeq);
+          clearTimeout(waiter.timer);
+          waiter.reject(err as Error);
+        }
+      });
+    });
+  }
+
+  /**
+   * Resolves a hostname on ProxyHub's authoritative physical network using HarmonyOS native DNS cache
+   * (`OH_NetConn_GetAddrInfo` on a background worker thread; requires only `INTERNET` permission).
+   */
+  async resolveHostOnPhysicalNet(
+    host: string,
+    family: ResolveHostFamily = 'all'
+  ): Promise<ResolveHostResult> {
+    const cleanHost: string = host.trim();
+    const famCode: number = family === 'ipv4' ? 1 : (family === 'ipv6' ? 2 : 0);
+    const raw = await vtun.resolveHostOnPhysicalNet(cleanHost, famCode);
+    let msg: string = 'ok';
+    if (!raw.ok) {
+      if (raw.errorCode === ERR_NO_PHYSICAL_NET) {
+        msg = '无可用物理网络（fail-closed）';
+      } else if (raw.errorCode === ERR_INVALID_PARAM) {
+        msg = '无效域名参数';
+      } else {
+        msg = `物理网络 DNS 解析失败 (netId=${raw.netId}, code=${raw.errorCode})`;
+      }
+    }
+    return {
+      ok: raw.ok,
+      netId: raw.netId,
+      errorCode: raw.errorCode,
+      addresses: raw.addresses.slice(),
+      message: msg
+    };
   }
 
   closeVirtualTun(closeClientFd: boolean = false): void {
@@ -233,13 +420,12 @@ export class ProxyHubClient {
     };
   }
 
-  /** Report host app real business bytes so heartbeats skip padding when real traffic is active. */
+  /** Reports business bytes for optional background notification rate display. */
   reportBusinessBytes(bytes: number): void {
     if (!Number.isFinite(bytes) || bytes <= 0) {
       return;
     }
-    const whole: number = Math.floor(bytes);
-    this.recordTraffic(whole);
+    this.recordTraffic(Math.floor(bytes));
   }
 
   start(): Promise<ProxyHubClientSnapshot> {
@@ -249,18 +435,22 @@ export class ProxyHubClient {
       }
       this.running = true;
       this.lastError = '';
-      this.samples = [];
+      this.pendingHeartbeatAcks = 0;
+      this.heartbeatInFlight = false;
+      this.reRegisterInFlight = false;
+      this.keepAliveRetryAttempt = 0;
       try {
         await this.connectAndRegister();
         this.startHeartbeatLoop();
-        if (this.keepAliveEnabled) {
+        if (this.bgTask !== undefined) {
           try {
-            await this.keepAlive.start();
-            this.keepAlive.setExternalConnected(true);
+            await this.bgTask.ensureTask();
+            this.bgTask.setConnected(true);
+            this.sendClientStateFrame();
           } catch (kaErr) {
             const e: BusinessError = kaErr as BusinessError;
             const code: number = typeof e.code === 'number' ? e.code : -1;
-            this.emit('keepalive_deferred', `DATA_TRANSFER 暂未拉起 (${code}: ${e.message || String(kaErr)})，将在前台调用 onAppForeground() 时自动补申`, code);
+            this.emit('keepalive_deferred', `后台任务暂未拉起 (${code}: ${e.message || String(kaErr)})，将在前台恢复`, code);
           }
         }
         this.emit('started', `已连接 ProxyHub (${this.activeEndpoint}, via=${this.discoveredVia}) 并注册策略`, 0);
@@ -269,50 +459,90 @@ export class ProxyHubClient {
         const err: BusinessError = error as BusinessError;
         this.lastError = `${typeof err.code === 'number' ? err.code : -1}: ${err.message || String(error)}`;
         this.emit('start_failed', this.lastError, typeof err.code === 'number' ? err.code : -1);
-        await this.cleanup(false);
+        await this.cleanup(false, false);
         throw error as Error;
       }
     });
   }
 
-  /** Call from host UIAbility.onBackground() to suppress routine background UI snapshot notifications. */
+  /** Call from host UIAbility.onBackground(). */
   onAppBackground(): void {
     this.appForeground = false;
-    this.keepAlive.setBackgroundMode(true);
+    if (this.bgTask !== undefined) {
+      this.bgTask.setBackgroundMode(true);
+    }
+    if (this.running && this.connected && this.keepAliveEnabled) {
+      this.sendClientStateFrame();
+    }
   }
 
-  /** Call from host UIAbility.onForeground() to re-acquire DATA_TRANSFER if it was deferred or cancelled. */
+  /** Call from host UIAbility.onForeground(). */
   onAppForeground(): void {
     this.appForeground = true;
-    this.keepAlive.setBackgroundMode(false);
-    if (this.running && this.keepAliveEnabled && this.keepAlive.getSnapshot().taskState !== 'active') {
-      this.keepAlive.ensureContinuousTask().then((): void => {
-        this.keepAlive.setExternalConnected(this.connected);
+    if (this.bgTask !== undefined) {
+      this.bgTask.setBackgroundMode(false);
+    }
+    this.clearKeepAliveRetryTimer();
+    this.keepAliveRetryAttempt = 0;
+    if (this.running && this.bgTask !== undefined && this.bgTask.getSnapshot().taskState !== 'active') {
+      this.bgTask.ensureTask().then((): void => {
+        if (this.bgTask !== undefined) {
+          this.bgTask.setConnected(this.connected);
+        }
+        this.sendClientStateFrame();
       }).catch((): void => {});
+    } else if (this.running && this.connected && this.keepAliveEnabled) {
+      this.sendClientStateFrame();
     }
     this.notifyState();
+  }
+
+  /** Incrementally updates only the fields provided in `patch`. */
+  patchPolicy(patch: PolicyPatch): Promise<void> {
+    return this.enqueue(async (): Promise<void> => {
+      if (patch.routes !== undefined) {
+        this.routes = this.cloneRoutes(patch.routes);
+      }
+      if (patch.dns !== undefined) {
+        this.dnsServers = patch.dns.servers.slice();
+        this.dnsRules = this.cloneDnsRules(patch.dns.rules);
+      }
+      if (patch.priority !== undefined && Number.isFinite(patch.priority)) {
+        this.priority = Math.floor(patch.priority);
+      }
+      if (patch.tunIp !== undefined) {
+        this.tunIp = patch.tunIp.trim();
+      }
+      if (patch.mtu !== undefined && Number.isFinite(patch.mtu) && patch.mtu >= 576) {
+        this.mtu = Math.min(9000, Math.floor(patch.mtu));
+      }
+      if (patch.respondIcmp !== undefined) {
+        this.respondIcmp = patch.respondIcmp;
+      }
+      if (patch.inboundLocalProxy !== undefined) {
+        this.inboundLocalProxy = patch.inboundLocalProxy;
+      }
+      this.notifyState();
+      if (this.connected) {
+        await this.sendPolicyFrame('update_policy');
+      }
+    });
   }
 
   updatePolicy(
     routes: RouteRuleInput[],
     dns: DnsPolicyInput,
     priority?: number,
-    upstream?: UpstreamEndpoint
+    l3Tun?: L3TunConfig
   ): Promise<void> {
-    return this.enqueue(async (): Promise<void> => {
-      this.routes = this.cloneRoutes(routes);
-      this.dnsServers = dns.servers.slice();
-      this.dnsRules = this.cloneDnsRules(dns.rules);
-      if (priority !== undefined) {
-        this.priority = Math.floor(priority);
-      }
-      if (upstream !== undefined) {
-        this.upstream = this.cloneUpstream(upstream);
-      }
-      this.notifyState();
-      if (this.connected) {
-        await this.sendPolicyFrame('update_policy');
-      }
+    return this.patchPolicy({
+      routes: routes,
+      dns: dns,
+      priority: priority,
+      tunIp: l3Tun?.tunIp,
+      mtu: l3Tun?.mtu,
+      respondIcmp: l3Tun?.respondIcmp,
+      inboundLocalProxy: l3Tun?.inboundLocalProxy
     });
   }
 
@@ -366,17 +596,31 @@ export class ProxyHubClient {
     });
   }
 
-  stop(): Promise<ProxyHubClientSnapshot> {
+  stop(closeClientTunFd: boolean = false): Promise<ProxyHubClientSnapshot> {
     return this.enqueue(async (): Promise<ProxyHubClientSnapshot> => {
-      await this.cleanup(true);
+      await this.cleanup(true, closeClientTunFd);
       this.emit('stopped', '已主动断开 ProxyHub 并撤回策略', 0);
       return this.getSnapshot();
     });
   }
 
-  private async cleanup(sendUnregister: boolean): Promise<void> {
+  private resolveKeepAliveOptions(raw: boolean | KeepAliveOptions | undefined): KeepAliveOptions | undefined {
+    if (raw === undefined || raw === false) {
+      return undefined;
+    }
+    if (raw === true) {
+      return { enabled: true };
+    }
+    if (raw.enabled === false) {
+      return undefined;
+    }
+    return raw;
+  }
+
+  private async cleanup(sendUnregister: boolean, closeClientTunFd: boolean): Promise<void> {
     this.running = false;
     this.clearTimers();
+    this.rejectPendingWaiters(new Error('客户端已停止'));
     if (sendUnregister && this.connected && this.client !== undefined) {
       try {
         await this.sendJson({
@@ -388,12 +632,18 @@ export class ProxyHubClient {
       }
     }
     await this.closeSocket();
-    this.closeVirtualTun(false);
+    this.closeVirtualTun(closeClientTunFd);
     this.l3TunInfo = undefined;
+    this.physicalNet = undefined;
+    vtun.setPhysicalNet(0, 0);
     this.registered = false;
-    this.keepAlive.setExternalConnected(false);
-    if (this.keepAliveEnabled) {
-      await this.keepAlive.stop();
+    this.reRegisterInFlight = false;
+    this.heartbeatInFlight = false;
+    this.cachedPongLen = 0;
+    this.cachedPongPayload = '';
+    if (this.bgTask !== undefined) {
+      this.bgTask.setConnected(false);
+      await this.bgTask.stop();
     }
     this.notifyState();
   }
@@ -409,7 +659,7 @@ export class ProxyHubClient {
     });
     this.activeEndpoint = found.wsUrl;
     this.discoveredVia = found.via;
-    this.emit('endpoint_discovered', `通过 DataShare(${found.via}) 发现端口 ${found.port} (${found.wsUrl})`, 0);
+    this.emit('endpoint_discovered', `通过 DataShare 发现端口 ${found.port} (${found.wsUrl})`, 0);
     return this.activeEndpoint;
   }
 
@@ -438,7 +688,10 @@ export class ProxyHubClient {
         }
         this.connected = true;
         this.reconnectAttempts = 0;
-        this.keepAlive.setExternalConnected(true);
+        this.pendingHeartbeatAcks = 0;
+        if (this.bgTask !== undefined) {
+          this.bgTask.setConnected(true);
+        }
         this.notifyState();
         if (!settled) {
           settled = true;
@@ -470,7 +723,12 @@ export class ProxyHubClient {
         this.client = undefined;
         this.connected = false;
         this.registered = false;
-        this.keepAlive.setExternalConnected(false);
+        this.pendingHeartbeatAcks = 0;
+        this.reRegisterInFlight = false;
+        this.rejectPendingWaiters(new Error(`连接断开(${reason.code})`));
+        if (this.bgTask !== undefined) {
+          this.bgTask.setConnected(false);
+        }
         this.notifyState();
         if (!settled) {
           settled = true;
@@ -507,22 +765,82 @@ export class ProxyHubClient {
       });
     });
 
-    await this.sendPolicyFrame('register');
+    await this.sendRegisterAndAwaitAck();
+  }
+
+  private async sendRegisterAndAwaitAck(): Promise<void> {
+    this.clearPendingRegisterAck(new Error('注册请求已被替换'));
+    const regSeq: number = this.nextSeq();
+    const ackPromise: Promise<void> = new Promise<void>((resolve, reject): void => {
+      const timer: number = setTimeout((): void => {
+        if (this.pendingRegisterAck !== undefined && this.pendingRegisterAck.seq === regSeq) {
+          this.pendingRegisterAck = undefined;
+          reject(new Error(`注册响应超时 (${REGISTER_ACK_TIMEOUT_MS}ms)`));
+        }
+      }, REGISTER_ACK_TIMEOUT_MS);
+      this.pendingRegisterAck = {
+        seq: regSeq,
+        timer: timer,
+        resolve: resolve,
+        reject: reject
+      };
+    });
+
+    try {
+      await this.sendPolicyFrame('register', regSeq);
+    } catch (err) {
+      this.clearPendingRegisterAck(err as Error);
+      throw err as Error;
+    }
+    await ackPromise;
+  }
+
+  private clearPendingRegisterAck(err?: Error): void {
+    const pending: PendingRegisterAck | undefined = this.pendingRegisterAck;
+    if (pending === undefined) {
+      return;
+    }
+    this.pendingRegisterAck = undefined;
+    clearTimeout(pending.timer);
+    if (err !== undefined) {
+      pending.reject(err);
+    } else {
+      pending.resolve();
+    }
+  }
+
+  private rejectPendingWaiters(err: Error): void {
+    this.clearPendingRegisterAck(err);
+    if (this.pendingPhysicalNetWaiters.size > 0) {
+      const waiters: PendingPhysicalNetWaiter[] = [];
+      this.pendingPhysicalNetWaiters.forEach((w: PendingPhysicalNetWaiter): void => {
+        waiters.push(w);
+      });
+      this.pendingPhysicalNetWaiters.clear();
+      for (let i: number = 0; i < waiters.length; i++) {
+        clearTimeout(waiters[i].timer);
+        waiters[i].reject(err);
+      }
+    }
   }
 
   private handleServerMessage(raw: string): void {
-    if (raw.startsWith('{"type":"heartbeat_ack"')) {
-      this.heartbeatAckCount += 1;
-      this.lastAckMessage = 'ok';
-      if (this.appForeground) {
-        this.notifyState();
-      }
+    // Fast path for server-initiated link ping frames: respond with requested pong size without JSON.parse churn.
+    if (raw.startsWith('{"type":"ping"')) {
+      this.handleServerPing(raw);
       return;
     }
+
     try {
       const msg: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
       const type: string = typeof msg['type'] === 'string' ? msg['type'] as string : '';
       const message: string = typeof msg['message'] === 'string' ? msg['message'] as string : type;
+      const msgSeq: number = typeof msg['seq'] === 'number' && Number.isFinite(msg['seq'] as number)
+        ? Math.floor(msg['seq'] as number) : 0;
+      if (type === 'ping') {
+        this.handleServerPing(raw);
+        return;
+      }
       if (type === 'register_ack' || type === 'policy_ack' || type === 'update_policy_ack') {
         const rawBypass: string = typeof msg['bypassMode'] === 'string' ? (msg['bypassMode'] as string) : '';
         if (rawBypass === 'self_protect') {
@@ -531,29 +849,168 @@ export class ProxyHubClient {
           this.bypassMode = 'blocked_app';
         }
         this.registered = true;
+        if (type === 'register_ack') {
+          this.pendingHeartbeatAcks = 0;
+        }
         this.lastAckMessage = message;
         this.emit(type, message, 0);
         const l3Info: L3TunSessionInfo | undefined = this.parseL3TunInfo(msg['l3Tun']);
         if (l3Info !== undefined) {
           this.applyL3TunInfo(l3Info);
         }
+        const netInfo: PhysicalNetInfo | undefined = this.parsePhysicalNetInfo(msg['physicalNet']);
+        if (netInfo !== undefined) {
+          this.applyPhysicalNetInfo(netInfo, type);
+        }
+        if (type === 'register_ack' && this.pendingRegisterAck !== undefined) {
+          if (msgSeq === 0 || msgSeq === this.pendingRegisterAck.seq) {
+            this.clearPendingRegisterAck();
+          }
+        }
       } else if (type === 'l3_tun_ready') {
         const l3Info: L3TunSessionInfo | undefined = this.parseL3TunInfo(msg['l3Tun']);
         if (l3Info !== undefined) {
           this.applyL3TunInfo(l3Info);
         }
+      } else if (type === 'network_changed') {
+        const netInfo: PhysicalNetInfo | undefined = this.parsePhysicalNetInfo(msg['physicalNet']);
+        if (netInfo !== undefined) {
+          this.applyPhysicalNetInfo(netInfo, 'network_changed');
+        }
+      } else if (type === 'physical_net_ack') {
+        const netInfo: PhysicalNetInfo | undefined = this.parsePhysicalNetInfo(msg['physicalNet']);
+        if (netInfo !== undefined) {
+          this.applyPhysicalNetInfo(netInfo, 'physical_net_ack');
+          this.resolvePhysicalNetWaiters(msgSeq, netInfo);
+        }
       } else if (type === 'heartbeat_ack') {
+        this.pendingHeartbeatAcks = 0;
         this.heartbeatAckCount += 1;
         this.lastAckMessage = message;
+        const l3Info: L3TunSessionInfo | undefined = this.parseL3TunInfo(msg['l3Tun']);
+        if (l3Info !== undefined) {
+          const vtunStats: VirtualTunBridgeStats = this.getVirtualTunStats();
+          const infoChanged: boolean = this.l3TunInfo === undefined ||
+            this.l3TunInfo.udpPort !== l3Info.udpPort ||
+            this.l3TunInfo.sessionToken !== l3Info.sessionToken ||
+            this.l3TunInfo.host !== l3Info.host;
+          const bridgeMismatch: boolean = vtunStats.active &&
+            (vtunStats.remoteUdpPort !== l3Info.udpPort || vtunStats.sessionToken !== l3Info.sessionToken);
+          if (infoChanged || bridgeMismatch) {
+            this.applyL3TunInfo(l3Info);
+          }
+        }
+        const netInfo: PhysicalNetInfo | undefined = this.parsePhysicalNetInfo(msg['physicalNet']);
+        if (netInfo !== undefined) {
+          this.applyPhysicalNetInfo(netInfo, 'heartbeat_ack');
+        }
         if (this.appForeground) {
           this.notifyState();
         }
       } else if (type === 'error') {
+        const code: string = typeof msg['code'] === 'string' ? (msg['code'] as string) : '';
         this.lastError = message;
         this.emit('hub_error', message, -1);
+        if (this.pendingRegisterAck !== undefined &&
+            (msgSeq === this.pendingRegisterAck.seq || code === 'UNSUPPORTED_MODE')) {
+          this.clearPendingRegisterAck(new Error(message));
+        }
+        if (msgSeq > 0) {
+          const netWaiter: PendingPhysicalNetWaiter | undefined = this.pendingPhysicalNetWaiters.get(msgSeq);
+          if (netWaiter !== undefined) {
+            this.pendingPhysicalNetWaiters.delete(msgSeq);
+            clearTimeout(netWaiter.timer);
+            netWaiter.reject(new Error(message));
+          }
+        }
+        const isLeaseError: boolean = code === 'LEASE_EXPIRED' ||
+          code === 'NOT_REGISTERED' ||
+          message.indexOf('租约已过期') >= 0 ||
+          message.indexOf('未注册') >= 0;
+        if (isLeaseError && this.running) {
+          this.registered = false;
+          this.emit('lease_expired', `控制面返回 ${code.length > 0 ? code : message}，立即自动重新注册`, -1);
+          this.triggerAutoReRegister();
+        }
       }
     } catch (_ignored) {
     }
+  }
+
+  private handleServerPing(raw: string): void {
+    const ws: webSocket.WebSocket | undefined = this.client;
+    if (ws === undefined || !this.connected) {
+      return;
+    }
+    const seqVal: number = this.extractJsonUintField(raw, '"seq":', 256);
+    const seq: number = seqVal >= 0 ? seqVal : 0;
+    let replySize: number = this.extractJsonUintField(raw, '"echoSize":', 256);
+    if (replySize < 0) {
+      replySize = this.measureStringFieldLen(raw, '"data":"');
+    }
+    if (replySize < 0) {
+      replySize = 0;
+    } else if (replySize > MAX_PONG_PAYLOAD_BYTES) {
+      replySize = MAX_PONG_PAYLOAD_BYTES;
+    }
+    const reply: string = replySize > 0
+      ? `{"type":"pong","seq":${seq},"data":"${this.getPongPayload(replySize)}"}`
+      : `{"type":"pong","seq":${seq}}`;
+    ws.send(reply).then((ok: boolean): void => {
+      if (ok) {
+        this.recordTraffic(reply.length);
+      }
+    }).catch((): void => {});
+  }
+
+  private getPongPayload(size: number): string {
+    if (size <= 0) {
+      return '';
+    }
+    if (size === this.cachedPongLen && this.cachedPongPayload.length === size) {
+      return this.cachedPongPayload;
+    }
+    const next: string = '0'.repeat(size);
+    this.cachedPongLen = size;
+    this.cachedPongPayload = next;
+    return next;
+  }
+
+  private extractJsonUintField(raw: string, keyWithColon: string, maxScanLen: number): number {
+    const idx: number = raw.indexOf(keyWithColon);
+    if (idx < 0 || idx >= maxScanLen) {
+      return -1;
+    }
+    let pos: number = idx + keyWithColon.length;
+    while (pos < raw.length && raw.charCodeAt(pos) === 32) {
+      pos += 1;
+    }
+    let end: number = pos;
+    while (end < raw.length) {
+      const ch: number = raw.charCodeAt(end);
+      if (ch < 48 || ch > 57) {
+        break;
+      }
+      end += 1;
+    }
+    if (end <= pos) {
+      return -1;
+    }
+    const parsed: number = Number(raw.substring(pos, end));
+    return Number.isFinite(parsed) ? Math.floor(parsed) : -1;
+  }
+
+  private measureStringFieldLen(raw: string, keyPrefix: string): number {
+    const idx: number = raw.indexOf(keyPrefix);
+    if (idx < 0) {
+      return -1;
+    }
+    const start: number = idx + keyPrefix.length;
+    const end: number = raw.indexOf('"', start);
+    if (end < start) {
+      return -1;
+    }
+    return end - start;
   }
 
   private parseL3TunInfo(obj: Object | undefined): L3TunSessionInfo | undefined {
@@ -598,83 +1055,229 @@ export class ProxyHubClient {
     );
   }
 
+  private parsePhysicalNetInfo(obj: Object | undefined): PhysicalNetInfo | undefined {
+    if (obj === undefined || obj === null || typeof obj !== 'object') {
+      return undefined;
+    }
+    const rec: Record<string, Object> = obj as Record<string, Object>;
+    const rawNetId: Object | undefined = rec['netId'];
+    const netId: number = typeof rawNetId === 'number' && Number.isFinite(rawNetId as number)
+      ? Math.max(0, Math.floor(rawNetId as number)) : 0;
+    const rawBearer: string = typeof rec['bearer'] === 'string' ? (rec['bearer'] as string) : 'none';
+    const bearer: PhysicalNetBearer = this.normalizeBearer(rawBearer);
+    const validated: boolean = rec['validated'] === true;
+    const interfaceName: string = typeof rec['interfaceName'] === 'string' ? (rec['interfaceName'] as string) : '';
+    const dnsServers: string[] = [];
+    if (Array.isArray(rec['dnsServers'])) {
+      const rawList: Object[] = rec['dnsServers'] as Object[];
+      for (let i: number = 0; i < rawList.length; i++) {
+        if (typeof rawList[i] === 'string' && (rawList[i] as string).trim().length > 0) {
+          dnsServers.push((rawList[i] as string).trim());
+        }
+      }
+    }
+    const rawEpoch: Object | undefined = rec['epoch'];
+    const epoch: number = typeof rawEpoch === 'number' && Number.isFinite(rawEpoch as number) && (rawEpoch as number) >= 0
+      ? Math.floor(rawEpoch as number) : 0;
+    const rawTs: Object | undefined = rec['updatedAtMs'];
+    const updatedAtMs: number = typeof rawTs === 'number' && Number.isFinite(rawTs as number) && (rawTs as number) > 0
+      ? Math.floor(rawTs as number) : Date.now();
+    return {
+      netId: netId,
+      bearer: bearer,
+      validated: validated,
+      interfaceName: interfaceName,
+      dnsServers: dnsServers,
+      epoch: epoch,
+      updatedAtMs: updatedAtMs
+    };
+  }
+
+  private normalizeBearer(raw: string): PhysicalNetBearer {
+    if (raw === 'wifi' || raw === 'cellular' || raw === 'ethernet' || raw === 'bluetooth' || raw === 'other') {
+      return raw;
+    }
+    return 'none';
+  }
+
+  private applyPhysicalNetInfo(info: PhysicalNetInfo, source: string): void {
+    vtun.setPhysicalNet(info.netId, info.epoch);
+    const prev: PhysicalNetInfo | undefined = this.physicalNet;
+    const changed: boolean = prev === undefined ||
+      prev.netId !== info.netId ||
+      prev.bearer !== info.bearer ||
+      prev.validated !== info.validated ||
+      prev.interfaceName !== info.interfaceName ||
+      prev.epoch !== info.epoch ||
+      !this.stringArraysEqual(prev.dnsServers, info.dnsServers);
+    this.physicalNet = this.clonePhysicalNet(info);
+    if (!changed) {
+      return;
+    }
+    this.emit(
+      'network_changed',
+      `物理网络同步 (${source}): netId=${info.netId} bearer=${info.bearer} validated=${info.validated} epoch=${info.epoch}`,
+      0
+    );
+    if (this.config.onNetworkChange !== undefined) {
+      try {
+        this.config.onNetworkChange(
+          this.clonePhysicalNet(info),
+          prev !== undefined ? this.clonePhysicalNet(prev) : undefined
+        );
+      } catch (_ignored) {
+      }
+    }
+  }
+
+  private resolvePhysicalNetWaiters(seq: number, info: PhysicalNetInfo): void {
+    if (seq > 0) {
+      const waiter: PendingPhysicalNetWaiter | undefined = this.pendingPhysicalNetWaiters.get(seq);
+      if (waiter !== undefined) {
+        this.pendingPhysicalNetWaiters.delete(seq);
+        clearTimeout(waiter.timer);
+        waiter.resolve(this.clonePhysicalNet(info));
+        return;
+      }
+    }
+    if (this.pendingPhysicalNetWaiters.size > 0) {
+      const all: PendingPhysicalNetWaiter[] = [];
+      this.pendingPhysicalNetWaiters.forEach((w: PendingPhysicalNetWaiter): void => {
+        all.push(w);
+      });
+      this.pendingPhysicalNetWaiters.clear();
+      for (let i: number = 0; i < all.length; i++) {
+        clearTimeout(all[i].timer);
+        all[i].resolve(this.clonePhysicalNet(info));
+      }
+    }
+  }
+
+  private clonePhysicalNet(info: PhysicalNetInfo): PhysicalNetInfo {
+    return {
+      netId: info.netId,
+      bearer: info.bearer,
+      validated: info.validated,
+      interfaceName: info.interfaceName,
+      dnsServers: info.dnsServers.slice(),
+      epoch: info.epoch,
+      updatedAtMs: info.updatedAtMs
+    };
+  }
+
+  private stringArraysEqual(a: string[], b: string[]): boolean {
+    if (a.length !== b.length) {
+      return false;
+    }
+    for (let i: number = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private startHeartbeatLoop(): void {
     if (this.heartbeatTimer !== -1) {
       clearInterval(this.heartbeatTimer);
     }
     this.heartbeatTimer = setInterval((): void => {
-      this.sendHeartbeatTick().catch((err: BusinessError): void => {
-        this.lastError = `${typeof err.code === 'number' ? err.code : -1}: ${err.message || String(err)}`;
-        this.emit('heartbeat_failed', this.lastError, typeof err.code === 'number' ? err.code : -1);
-      });
+      this.triggerHeartbeatTick();
     }, this.heartbeatIntervalMs);
   }
 
+  private triggerHeartbeatTick(): void {
+    this.sendHeartbeatTick().catch((err: BusinessError): void => {
+      const code: number = typeof err.code === 'number' ? err.code : -1;
+      this.lastError = `${code}: ${err.message || String(err)}`;
+      this.emit('heartbeat_failed', this.lastError, code);
+    });
+  }
+
   private async sendHeartbeatTick(): Promise<void> {
+    if (!this.running) {
+      return;
+    }
+    if (this.bgTask !== undefined) {
+      const snap: BackgroundTaskSnapshot = this.bgTask.getSnapshot();
+      const refreshMs: number = this.bgTask.getRefreshIntervalMs();
+      if (snap.taskState === 'active' && snap.lastNotificationTs > 0 &&
+          (Date.now() - snap.lastNotificationTs) >= refreshMs) {
+        this.bgTask.refreshNotificationNow().catch((): void => {});
+      }
+    }
+    if (!this.connected || this.client === undefined || this.heartbeatInFlight) {
+      return;
+    }
+    if (this.pendingHeartbeatAcks >= HEARTBEAT_ACK_MAX_MISSED) {
+      const missed: number = this.pendingHeartbeatAcks;
+      this.emit('heartbeat_timeout', `连续 ${missed} 次心跳未收到 ACK，主动断开并重连`, -1);
+      await this.forceReconnectAfterFailure();
+      return;
+    }
+
+    this.heartbeatInFlight = true;
+    try {
+      const vtunStats: VirtualTunBridgeStats = this.getVirtualTunStats();
+      if (vtunStats.active) {
+        const totalBytes: number = vtunStats.rxBytes + vtunStats.txBytes;
+        if (totalBytes > this.lastVtunTotalBytes) {
+          this.recordTraffic(totalBytes - this.lastVtunTotalBytes);
+          this.lastVtunTotalBytes = totalBytes;
+        } else if (totalBytes < this.lastVtunTotalBytes) {
+          this.lastVtunTotalBytes = totalBytes;
+          if (totalBytes > 0) {
+            this.recordTraffic(totalBytes);
+          }
+        }
+      }
+
+      const payload: Record<string, Object> = {
+        'type': 'heartbeat',
+        'seq': this.nextSeq(),
+        'clientId': this.clientId,
+        'ts': Date.now()
+      };
+      this.pendingHeartbeatAcks += 1;
+      await this.sendJson(payload);
+      this.heartbeatSentCount += 1;
+    } catch (err) {
+      const bErr: BusinessError = err as BusinessError;
+      const code: number = typeof bErr.code === 'number' ? bErr.code : -1;
+      this.lastError = `${code}: ${bErr.message || String(err)}`;
+      this.emit('heartbeat_failed', this.lastError, code);
+      if (this.running) {
+        await this.forceReconnectAfterFailure();
+      }
+    } finally {
+      this.heartbeatInFlight = false;
+    }
+  }
+
+  private sendClientStateFrame(): void {
     if (!this.running || !this.connected || this.client === undefined) {
       return;
     }
-    const vtunStats: VirtualTunBridgeStats = this.getVirtualTunStats();
-    if (vtunStats.active) {
-      const totalBytes: number = vtunStats.rxBytes + vtunStats.txBytes;
-      if (totalBytes > this.lastVtunTotalBytes) {
-        this.recordTraffic(totalBytes - this.lastVtunTotalBytes);
-        this.lastVtunTotalBytes = totalBytes;
-      } else if (totalBytes < this.lastVtunTotalBytes) {
-        this.lastVtunTotalBytes = totalBytes;
-        if (totalBytes > 0) {
-          this.recordTraffic(totalBytes);
-        }
-      }
-    }
-
-    let pad: string = '';
-    if (this.floorEnabled) {
-      const recent: number = this.getRecentWindowBytes();
-      if (recent < this.floorMinBytes) {
-        const deficit: number = this.floorMinBytes - recent;
-        const need: number = Math.min(this.floorChunkBytes, Math.max(1024, Math.ceil(deficit / 2)));
-        pad = need === this.floorChunkBytes ? this.padPool : this.padPool.substring(0, need);
-      }
-    }
-    const payload: Record<string, Object> = {
-      'type': 'heartbeat',
+    const taskActive: boolean = this.bgTask !== undefined && this.bgTask.getSnapshot().taskState === 'active';
+    this.sendJson({
+      'type': 'client_state',
       'seq': this.nextSeq(),
       'clientId': this.clientId,
-      'ts': Date.now()
-    };
-    if (pad.length > 0) {
-      payload['pad'] = pad;
-    }
-    await this.sendJson(payload);
-    this.heartbeatSentCount += 1;
+      'foreground': this.appForeground,
+      'keepAlive': this.keepAliveEnabled,
+      'taskActive': taskActive
+    }).catch((): void => {});
   }
 
-  private async sendPolicyFrame(frameType: string): Promise<void> {
-    const upstreamObj: Record<string, Object> = {
-      'type': this.upstream.type
+  private async sendPolicyFrame(frameType: string, explicitSeq?: number): Promise<void> {
+    const l3TunObj: Record<string, Object> = {
+      'type': 'l3_tun',
+      'mtu': this.mtu,
+      'respondIcmp': this.respondIcmp,
+      'inboundLocalProxy': this.inboundLocalProxy
     };
-    if (this.upstream.host !== undefined) {
-      upstreamObj['host'] = this.upstream.host;
-    } else if (this.upstream.type !== 'l3_tun') {
-      upstreamObj['host'] = '127.0.0.1';
-    }
-    if (this.upstream.port !== undefined) {
-      upstreamObj['port'] = this.upstream.port;
-    } else if (this.upstream.type !== 'l3_tun') {
-      upstreamObj['port'] = 0;
-    }
-    if (this.upstream.tunIp !== undefined && this.upstream.tunIp.length > 0) {
-      upstreamObj['tunIp'] = this.upstream.tunIp;
-    }
-    if (this.upstream.mtu !== undefined && this.upstream.mtu > 0) {
-      upstreamObj['mtu'] = Math.floor(this.upstream.mtu);
-    }
-    if (this.upstream.respondIcmp !== undefined) {
-      upstreamObj['respondIcmp'] = this.upstream.respondIcmp;
-    }
-    if (this.upstream.inboundLocalProxy !== undefined) {
-      upstreamObj['inboundLocalProxy'] = this.upstream.inboundLocalProxy;
+    if (this.tunIp.length > 0) {
+      l3TunObj['tunIp'] = this.tunIp;
     }
 
     const dnsObj: Record<string, Object> = {
@@ -683,14 +1286,17 @@ export class ProxyHubClient {
     };
     await this.sendJson({
       'type': frameType,
-      'seq': this.nextSeq(),
+      'seq': explicitSeq !== undefined ? explicitSeq : this.nextSeq(),
       'clientId': this.clientId,
       'displayName': this.displayName,
       'iconBase64': this.iconBase64,
       'priority': this.priority,
       'bypassMode': this.bypassMode,
+      'keepAlive': this.keepAliveEnabled,
+      'foreground': this.appForeground,
       'heartbeatTimeoutMs': this.heartbeatTimeoutMs,
-      'upstream': upstreamObj,
+      'l3Tun': l3TunObj,
+      'upstream': l3TunObj,
       'routes': this.serializeRoutes(this.routes),
       'dns': dnsObj
     });
@@ -754,8 +1360,97 @@ export class ProxyHubClient {
     }, delay);
   }
 
+  private triggerAutoReRegister(): void {
+    if (!this.running || this.reRegisterInFlight) {
+      return;
+    }
+    this.reRegisterInFlight = true;
+    const op: Promise<void> = (this.connected && this.client !== undefined)
+      ? this.sendPolicyFrame('register')
+      : Promise.reject(new Error('WebSocket 未连接'));
+    op.then((): void => {
+      this.reRegisterInFlight = false;
+    }).catch((err: BusinessError): void => {
+      this.reRegisterInFlight = false;
+      const code: number = typeof err.code === 'number' ? err.code : -1;
+      this.lastError = `${code}: ${err.message || String(err)}`;
+      this.emit('reregister_failed', this.lastError, code);
+      this.forceReconnectAfterFailure().catch((): void => {});
+    });
+  }
+
+  private async forceReconnectAfterFailure(): Promise<void> {
+    await this.closeSocket();
+    this.registered = false;
+    this.pendingHeartbeatAcks = 0;
+    if (this.bgTask !== undefined) {
+      this.bgTask.setConnected(false);
+    }
+    this.notifyState();
+    if (this.running && this.autoReconnect) {
+      this.scheduleReconnect();
+    }
+  }
+
+  private scheduleKeepAliveRetry(): void {
+    if (!this.running || this.bgTask === undefined || this.keepAliveRetryTimer !== -1) {
+      return;
+    }
+    if (this.keepAliveRetryAttempt >= KEEPALIVE_RETRY_BACKOFF_MS.length) {
+      this.emit(
+        'keepalive_recovery_exhausted',
+        `后台任务恢复重试已达上限（${this.keepAliveRetryAttempt} 次），将在前台自动补申`,
+        -1
+      );
+      return;
+    }
+    const delayMs: number = KEEPALIVE_RETRY_BACKOFF_MS[this.keepAliveRetryAttempt];
+    const attemptNum: number = this.keepAliveRetryAttempt + 1;
+    this.keepAliveRetryAttempt = attemptNum;
+    this.keepAliveRetryTimer = setTimeout((): void => {
+      this.keepAliveRetryTimer = -1;
+      if (!this.running || this.bgTask === undefined) {
+        return;
+      }
+      if (this.bgTask.getSnapshot().taskState === 'active') {
+        this.keepAliveRetryAttempt = 0;
+        return;
+      }
+      this.bgTask.ensureTask().then((): void => {
+        if (!this.running || this.bgTask === undefined) {
+          return;
+        }
+        this.bgTask.setConnected(this.connected);
+        this.keepAliveRetryAttempt = 0;
+        this.clearKeepAliveRetryTimer();
+        this.emit('keepalive_recovered', `后台任务自动恢复成功（第 ${attemptNum} 次尝试）`, 0);
+        this.sendClientStateFrame();
+      }).catch((err: BusinessError): void => {
+        const code: number = typeof err.code === 'number' ? err.code : -1;
+        const msg: string = typeof err.message === 'string' ? err.message : String(err);
+        this.emit(
+          'keepalive_retry_failed',
+          `后台任务恢复失败（第 ${attemptNum}/${KEEPALIVE_RETRY_BACKOFF_MS.length} 次）: ${code} ${msg}`,
+          code
+        );
+        if (this.running && this.bgTask !== undefined) {
+          this.scheduleKeepAliveRetry();
+        }
+      });
+    }, delayMs);
+  }
+
+  private clearKeepAliveRetryTimer(): void {
+    if (this.keepAliveRetryTimer !== -1) {
+      clearTimeout(this.keepAliveRetryTimer);
+      this.keepAliveRetryTimer = -1;
+    }
+  }
+
   private async closeSocket(): Promise<void> {
     const ws: webSocket.WebSocket | undefined = this.client;
+    this.pendingHeartbeatAcks = 0;
+    this.rejectPendingWaiters(new Error('连接已关闭'));
     if (ws === undefined) {
       this.connected = false;
       return;
@@ -777,52 +1472,19 @@ export class ProxyHubClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = -1;
     }
+    this.clearKeepAliveRetryTimer();
+    this.keepAliveRetryAttempt = 0;
   }
 
   private recordTraffic(bytes: number): void {
-    const now: number = Date.now();
-    const len: number = this.samples.length;
-    if (len > 0 && now - this.samples[len - 1].ts < 1000) {
-      this.samples[len - 1].bytes += bytes;
-    } else {
-      this.samples.push({ ts: now, bytes: bytes });
-    }
-    this.pruneSamples(now);
-    this.keepAlive.reportBusinessBytes(bytes);
-  }
-
-  private getRecentWindowBytes(): number {
-    const now: number = Date.now();
-    this.pruneSamples(now);
-    let total: number = 0;
-    for (let i: number = 0; i < this.samples.length; i++) {
-      total += this.samples[i].bytes;
-    }
-    return total;
-  }
-
-  private pruneSamples(now: number): void {
-    const cutoff: number = now - this.floorWindowMs;
-    while (this.samples.length > 0 && this.samples[0].ts < cutoff) {
-      this.samples.shift();
+    if (this.bgTask !== undefined) {
+      this.bgTask.reportBytes(bytes);
     }
   }
 
   private nextSeq(): number {
     this.seq += 1;
     return this.seq;
-  }
-
-  private cloneUpstream(u: UpstreamEndpoint): UpstreamEndpoint {
-    return {
-      type: u.type,
-      host: u.host,
-      port: u.port,
-      tunIp: u.tunIp,
-      mtu: u.mtu,
-      respondIcmp: u.respondIcmp,
-      inboundLocalProxy: u.inboundLocalProxy
-    };
   }
 
   private cloneRoutes(list: RouteRuleInput[]): RouteRuleInput[] {
@@ -856,11 +1518,14 @@ export class ProxyHubClient {
   private serializeRoutes(list: RouteRuleInput[]): Record<string, Object>[] {
     const out: Record<string, Object>[] = [];
     for (let i: number = 0; i < list.length; i++) {
-      out.push({
+      const obj: Record<string, Object> = {
         'cidr': list[i].cidr,
-        'action': list[i].action,
-        'comment': list[i].comment === undefined ? '' : list[i].comment!
-      });
+        'action': list[i].action
+      };
+      if (list[i].comment !== undefined) {
+        obj['comment'] = list[i].comment as string;
+      }
+      out.push(obj);
     }
     return out;
   }
@@ -868,29 +1533,39 @@ export class ProxyHubClient {
   private serializeDnsRules(list: DnsRuleInput[]): Record<string, Object>[] {
     const out: Record<string, Object>[] = [];
     for (let i: number = 0; i < list.length; i++) {
-      out.push({
-        'id': list[i].id,
-        'match': list[i].match,
-        'pattern': list[i].pattern,
-        'action': list[i].action,
-        'answerIp': list[i].answerIp === undefined ? '' : list[i].answerIp!,
-        'dnsServer': list[i].dnsServer === undefined ? '' : list[i].dnsServer!,
-        'comment': list[i].comment === undefined ? '' : list[i].comment!
-      });
+      const d: DnsRuleInput = list[i];
+      const obj: Record<string, Object> = {
+        'id': d.id,
+        'match': d.match,
+        'pattern': d.pattern,
+        'action': d.action
+      };
+      if (d.answerIp !== undefined) {
+        obj['answerIp'] = d.answerIp;
+      }
+      if (d.dnsServer !== undefined) {
+        obj['dnsServer'] = d.dnsServer;
+      }
+      if (d.comment !== undefined) {
+        obj['comment'] = d.comment;
+      }
+      out.push(obj);
     }
     return out;
   }
 
   private emit(type: string, message: string, code?: number): void {
-    hilog.info(LOG_DOMAIN, LOG_TAG, '%{public}s %{public}s', type, message);
+    hilog.info(LOG_DOMAIN, LOG_TAG, '[%{public}s] %{public}s', type, message);
     if (this.config.onEvent !== undefined) {
       try {
-        this.config.onEvent({ type: type, ts: Date.now(), message: message, code: code });
+        this.config.onEvent({
+          type: type,
+          ts: Date.now(),
+          message: message,
+          code: code
+        });
       } catch (_ignored) {
       }
-    }
-    if (!this.appForeground && type === 'keepalive_liveview_refreshed') {
-      return;
     }
     this.notifyState();
   }

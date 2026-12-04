@@ -1,7 +1,7 @@
 {
   "name": "@proxyhub/keepalive",
-  "version": "1.1.0",
-  "description": "Third-party HarmonyOS app background keep-alive HAR (DATA_TRANSFER + LiveView progress refresh + adaptive loopback traffic floor + VirtualTunBridge)",
+  "version": "2.0.0",
+  "description": "HarmonyOS client SDK and native L3 virtual TUN bridge for integrating third-party apps with ProxyHub",
   "main": "Index.ets",
   "author": "ProxyHub",
   "license": "Apache-2.0",

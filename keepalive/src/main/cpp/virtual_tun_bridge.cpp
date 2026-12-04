@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "virtual_tun_bridge.h"
 
 #include <algorithm>
@@ -8,16 +12,30 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <vector>
+
+#if defined(__OHOS__) || defined(__linux__)
+#define VTUN_HAS_MMSG 1
+#else
+#define VTUN_HAS_MMSG 0
+#endif
 
 namespace proxyhub {
 
 namespace {
 
 constexpr size_t MAX_PACKET_SIZE = 65536;
+constexpr size_t VTUN_BATCH_SIZE = 32;
+constexpr size_t VTUN_MAX_BATCHES_PER_TURN = 2;
+#if !VTUN_HAS_MMSG
+constexpr size_t VTUN_MAX_PKTS_PER_TURN = VTUN_BATCH_SIZE * VTUN_MAX_BATCHES_PER_TURN;
+#endif
 constexpr int SOCKET_BUF_BYTES = 512 * 1024;
 constexpr int FALLBACK_BUF_BYTES = 256 * 1024;
+constexpr int64_t HELLO_RETRY_MS = 500;
+constexpr int HELLO_MAX_FAST_RETRIES = 10;
 constexpr int64_t HELLO_KEEPALIVE_MS = 30000;
 
 inline void writeU32BE(uint8_t* p, uint32_t v) {
@@ -285,9 +303,60 @@ void VirtualTunBridge::sendHello(const sockaddr_in& remoteAddr, uint32_t token) 
 }
 
 void VirtualTunBridge::workerLoop() {
+#if VTUN_HAS_MMSG
+    const size_t slotPayload = std::min<size_t>(
+        MAX_PACKET_SIZE,
+        std::max<size_t>(2048U, static_cast<size_t>(mtu_) + 256U)
+    );
+    const size_t slotStride = 4U + slotPayload;
+    std::vector<uint8_t> batchBuf(VTUN_BATCH_SIZE * slotStride);
+
+    struct iovec bridgeRxIovs[VTUN_BATCH_SIZE]{};
+    struct mmsghdr bridgeRxMsgs[VTUN_BATCH_SIZE]{};
+    struct iovec udpTxIovs[VTUN_BATCH_SIZE]{};
+    struct mmsghdr udpTxMsgs[VTUN_BATCH_SIZE]{};
+
+    sockaddr_in udpRxAddrs[VTUN_BATCH_SIZE]{};
+    struct iovec udpRxIovs[VTUN_BATCH_SIZE]{};
+    struct mmsghdr udpRxMsgs[VTUN_BATCH_SIZE]{};
+    struct iovec bridgeTxIovs[VTUN_BATCH_SIZE]{};
+    struct mmsghdr bridgeTxMsgs[VTUN_BATCH_SIZE]{};
+
+    std::memset(bridgeRxMsgs, 0, sizeof(bridgeRxMsgs));
+    std::memset(udpTxMsgs, 0, sizeof(udpTxMsgs));
+    std::memset(udpRxMsgs, 0, sizeof(udpRxMsgs));
+    std::memset(bridgeTxMsgs, 0, sizeof(bridgeTxMsgs));
+
+    for (size_t i = 0; i < VTUN_BATCH_SIZE; ++i) {
+        uint8_t* slot = batchBuf.data() + i * slotStride;
+        bridgeRxIovs[i].iov_base = slot + 4;
+        bridgeRxIovs[i].iov_len = slotPayload;
+        bridgeRxMsgs[i].msg_hdr.msg_iov = &bridgeRxIovs[i];
+        bridgeRxMsgs[i].msg_hdr.msg_iovlen = 1;
+
+        udpTxMsgs[i].msg_hdr.msg_iov = &udpTxIovs[i];
+        udpTxMsgs[i].msg_hdr.msg_iovlen = 1;
+
+        udpRxIovs[i].iov_base = slot;
+        udpRxIovs[i].iov_len = slotStride;
+        udpRxMsgs[i].msg_hdr.msg_name = &udpRxAddrs[i];
+        udpRxMsgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+        udpRxMsgs[i].msg_hdr.msg_iov = &udpRxIovs[i];
+        udpRxMsgs[i].msg_hdr.msg_iovlen = 1;
+
+        bridgeTxMsgs[i].msg_hdr.msg_iov = &bridgeTxIovs[i];
+        bridgeTxMsgs[i].msg_hdr.msg_iovlen = 1;
+    }
+#else
     std::vector<uint8_t> pktBuf(4 + MAX_PACKET_SIZE);
+#endif
     int64_t lastHelloMs = 0;
     bool bridgePeerClosed = false;
+    bool helloAcked = false;
+    int helloRetryCount = 0;
+    uint16_t boundPort = 0;
+    uint32_t boundToken = 0;
+    uint32_t boundIpNet = 0;
 
     while (running_.load(std::memory_order_acquire)) {
         pollfd fds[3];
@@ -301,20 +370,30 @@ void VirtualTunBridge::workerLoop() {
         fds[2].events = POLLIN;
         fds[2].revents = 0;
 
+        sockaddr_in preAddr{};
         uint16_t prePort = 0;
         uint32_t preToken = 0;
         {
             std::lock_guard<std::mutex> rlock(remoteMutex_);
+            preAddr = remoteAddr_;
             prePort = remoteUdpPort_;
             preToken = sessionToken_;
         }
 
         int timeoutMs = -1;
         if (prePort > 0 && preToken != 0) {
-            const int64_t remaining = (lastHelloMs == 0)
-                ? 0
-                : std::max<int64_t>(0, HELLO_KEEPALIVE_MS - (nowMs() - lastHelloMs));
-            timeoutMs = static_cast<int>(std::min<int64_t>(remaining, HELLO_KEEPALIVE_MS));
+            if (prePort != boundPort || preToken != boundToken ||
+                preAddr.sin_addr.s_addr != boundIpNet) {
+                timeoutMs = 0;
+            } else {
+                const int64_t intervalMs = (!helloAcked && helloRetryCount < HELLO_MAX_FAST_RETRIES)
+                    ? HELLO_RETRY_MS
+                    : HELLO_KEEPALIVE_MS;
+                const int64_t remaining = (lastHelloMs == 0)
+                    ? 0
+                    : std::max<int64_t>(0, intervalMs - (nowMs() - lastHelloMs));
+                timeoutMs = static_cast<int>(std::min<int64_t>(remaining, intervalMs));
+            }
         }
 
         int rc = poll(fds, 3, timeoutMs);
@@ -349,18 +428,88 @@ void VirtualTunBridge::workerLoop() {
             token = sessionToken_;
         }
 
-        const int64_t now = nowMs();
-        if (remotePort > 0 && token != 0 &&
-            (woken || lastHelloMs == 0 || (now - lastHelloMs) >= HELLO_KEEPALIVE_MS)) {
+        const bool targetChanged = (remotePort != boundPort ||
+            token != boundToken ||
+            remoteAddr.sin_addr.s_addr != boundIpNet);
+        if (woken || targetChanged) {
+            boundPort = remotePort;
+            boundToken = token;
+            boundIpNet = remoteAddr.sin_addr.s_addr;
+            helloAcked = false;
+            helloRetryCount = 0;
+            lastHelloMs = 0;
+        }
+
+        if (remotePort > 0 && token != 0 && lastHelloMs == 0) {
             sendHello(remoteAddr, token);
-            lastHelloMs = now;
+            lastHelloMs = nowMs();
         }
 
         if ((fds[0].revents & POLLIN) != 0) {
-            for (;;) {
+            uint64_t batchTxPkts = 0;
+            uint64_t batchTxBytes = 0;
+#if VTUN_HAS_MMSG
+            for (size_t b = 0; b < VTUN_MAX_BATCHES_PER_TURN && !bridgePeerClosed; ++b) {
+                int nMsgs = recvmmsg(bridgeFd_, bridgeRxMsgs, VTUN_BATCH_SIZE, MSG_DONTWAIT, nullptr);
+                if (nMsgs < 0) {
+                    if (errno == EINTR) {
+                        --b;
+                        continue;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        break;
+                    }
+                    bridgePeerClosed = true;
+                    break;
+                }
+                if (nMsgs == 0) {
+                    break;
+                }
+                unsigned int txCnt = 0;
+                for (int i = 0; i < nMsgs; ++i) {
+                    const size_t n = bridgeRxMsgs[i].msg_len;
+                    bridgeRxMsgs[i].msg_hdr.msg_flags = 0;
+                    if (n == 0 || remotePort == 0 || token == 0) {
+                        continue;
+                    }
+                    uint8_t* slot = batchBuf.data() + static_cast<size_t>(i) * slotStride;
+                    writeU32BE(slot, token);
+                    udpTxIovs[txCnt].iov_base = slot;
+                    udpTxIovs[txCnt].iov_len = n + 4U;
+                    udpTxMsgs[txCnt].msg_hdr.msg_name = &remoteAddr;
+                    udpTxMsgs[txCnt].msg_hdr.msg_namelen = sizeof(remoteAddr);
+                    ++txCnt;
+                }
+                if (txCnt > 0) {
+                    unsigned int offset = 0;
+                    while (offset < txCnt) {
+                        int sent = sendmmsg(udpFd_, udpTxMsgs + offset, txCnt - offset, MSG_DONTWAIT);
+                        if (sent > 0) {
+                            for (int j = 0; j < sent; ++j) {
+                                const size_t flen = udpTxIovs[offset + static_cast<unsigned int>(j)].iov_len;
+                                if (flen > 4U) {
+                                    ++batchTxPkts;
+                                    batchTxBytes += static_cast<uint64_t>(flen - 4U);
+                                }
+                            }
+                            offset += static_cast<unsigned int>(sent);
+                        } else if (sent < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (static_cast<size_t>(nMsgs) < VTUN_BATCH_SIZE) {
+                    break;
+                }
+            }
+#else
+            for (size_t pkts = 0; pkts < VTUN_MAX_PKTS_PER_TURN && !bridgePeerClosed; ++pkts) {
                 ssize_t n = recv(bridgeFd_, pktBuf.data() + 4, MAX_PACKET_SIZE, 0);
                 if (n < 0) {
                     if (errno == EINTR) {
+                        --pkts;
                         continue;
                     }
                     if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -383,17 +532,96 @@ void VirtualTunBridge::workerLoop() {
                         sizeof(remoteAddr)
                     );
                     if (sent > 4) {
-                        txPackets_.fetch_add(1, std::memory_order_relaxed);
-                        txBytes_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+                        ++batchTxPkts;
+                        batchTxBytes += static_cast<uint64_t>(n);
                     }
                 }
+            }
+#endif
+            if (batchTxPkts > 0) {
+                txPackets_.fetch_add(batchTxPkts, std::memory_order_relaxed);
+                txBytes_.fetch_add(batchTxBytes, std::memory_order_relaxed);
             }
         } else if ((fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
             bridgePeerClosed = true;
         }
 
         if ((fds[1].revents & POLLIN) != 0) {
-            for (;;) {
+            uint64_t batchRxPkts = 0;
+            uint64_t batchRxBytes = 0;
+            int sendFlags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+            sendFlags |= MSG_NOSIGNAL;
+#endif
+#if VTUN_HAS_MMSG
+            for (size_t b = 0; b < VTUN_MAX_BATCHES_PER_TURN; ++b) {
+                int nMsgs = recvmmsg(udpFd_, udpRxMsgs, VTUN_BATCH_SIZE, MSG_DONTWAIT, nullptr);
+                if (nMsgs < 0) {
+                    if (errno == EINTR) {
+                        --b;
+                        continue;
+                    }
+                    break;
+                }
+                if (nMsgs == 0) {
+                    break;
+                }
+                unsigned int rxTxCnt = 0;
+                for (int i = 0; i < nMsgs; ++i) {
+                    const size_t n = udpRxMsgs[i].msg_len;
+                    const sockaddr_in srcAddr = udpRxAddrs[i];
+                    udpRxMsgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+                    udpRxMsgs[i].msg_hdr.msg_flags = 0;
+                    if (n < 4U) {
+                        continue;
+                    }
+                    uint8_t* slot = batchBuf.data() + static_cast<size_t>(i) * slotStride;
+                    const uint32_t pktToken = readU32BE(slot);
+                    if (token == 0 || pktToken != token) {
+                        continue;
+                    }
+                    if (n == 4U) {
+                        if (remotePort > 0 &&
+                            srcAddr.sin_family == AF_INET &&
+                            srcAddr.sin_addr.s_addr == remoteAddr.sin_addr.s_addr &&
+                            srcAddr.sin_port == remoteAddr.sin_port) {
+                            helloAcked = true;
+                            helloRetryCount = 0;
+                        }
+                        continue;
+                    }
+                    helloAcked = true;
+                    helloRetryCount = 0;
+                    if (!bridgePeerClosed && bridgeFd_ >= 0) {
+                        bridgeTxIovs[rxTxCnt].iov_base = slot + 4;
+                        bridgeTxIovs[rxTxCnt].iov_len = n - 4U;
+                        ++rxTxCnt;
+                    }
+                }
+                if (rxTxCnt > 0) {
+                    unsigned int offset = 0;
+                    while (offset < rxTxCnt) {
+                        int sent = sendmmsg(bridgeFd_, bridgeTxMsgs + offset, rxTxCnt - offset, sendFlags);
+                        if (sent > 0) {
+                            for (int j = 0; j < sent; ++j) {
+                                const size_t plen = bridgeTxIovs[offset + static_cast<unsigned int>(j)].iov_len;
+                                ++batchRxPkts;
+                                batchRxBytes += static_cast<uint64_t>(plen);
+                            }
+                            offset += static_cast<unsigned int>(sent);
+                        } else if (sent < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (static_cast<size_t>(nMsgs) < VTUN_BATCH_SIZE) {
+                    break;
+                }
+            }
+#else
+            for (size_t pkts = 0; pkts < VTUN_MAX_PKTS_PER_TURN; ++pkts) {
                 sockaddr_in srcAddr{};
                 socklen_t srcLen = sizeof(srcAddr);
                 ssize_t n = recvfrom(
@@ -406,25 +634,31 @@ void VirtualTunBridge::workerLoop() {
                 );
                 if (n < 0) {
                     if (errno == EINTR) {
+                        --pkts;
                         continue;
-                    }
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                        break;
                     }
                     break;
                 }
-                if (n <= 4) {
+                if (n < 4) {
                     continue;
                 }
                 const uint32_t pktToken = readU32BE(pktBuf.data());
                 if (token == 0 || pktToken != token) {
                     continue;
                 }
+                if (n == 4) {
+                    if (remotePort > 0 &&
+                        srcAddr.sin_family == AF_INET &&
+                        srcAddr.sin_addr.s_addr == remoteAddr.sin_addr.s_addr &&
+                        srcAddr.sin_port == remoteAddr.sin_port) {
+                        helloAcked = true;
+                        helloRetryCount = 0;
+                    }
+                    continue;
+                }
+                helloAcked = true;
+                helloRetryCount = 0;
                 if (!bridgePeerClosed && bridgeFd_ >= 0) {
-                    int sendFlags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-                    sendFlags |= MSG_NOSIGNAL;
-#endif
                     ssize_t sent = send(
                         bridgeFd_,
                         pktBuf.data() + 4,
@@ -432,10 +666,29 @@ void VirtualTunBridge::workerLoop() {
                         sendFlags
                     );
                     if (sent > 0) {
-                        rxPackets_.fetch_add(1, std::memory_order_relaxed);
-                        rxBytes_.fetch_add(static_cast<uint64_t>(sent), std::memory_order_relaxed);
+                        ++batchRxPkts;
+                        batchRxBytes += static_cast<uint64_t>(sent);
                     }
                 }
+            }
+#endif
+            if (batchRxPkts > 0) {
+                rxPackets_.fetch_add(batchRxPkts, std::memory_order_relaxed);
+                rxBytes_.fetch_add(batchRxBytes, std::memory_order_relaxed);
+            }
+        }
+
+        if (remotePort > 0 && token != 0 && lastHelloMs != 0) {
+            const int64_t now = nowMs();
+            if (!helloAcked && helloRetryCount < HELLO_MAX_FAST_RETRIES) {
+                if ((now - lastHelloMs) >= HELLO_RETRY_MS) {
+                    sendHello(remoteAddr, token);
+                    lastHelloMs = now;
+                    helloRetryCount += 1;
+                }
+            } else if ((now - lastHelloMs) >= HELLO_KEEPALIVE_MS) {
+                sendHello(remoteAddr, token);
+                lastHelloMs = now;
             }
         }
     }

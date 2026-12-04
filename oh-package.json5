@@ -1,8 +1,8 @@
 {
   "modelVersion": "6.26.2",
   "name": "proxyhub-keepalive-workspace",
-  "version": "1.1.0",
-  "description": "ProxyHub third-party HarmonyOS app keep-alive HAR workspace",
+  "version": "2.0.0",
+  "description": "ProxyHub third-party HarmonyOS client SDK and virtual TUN HAR workspace",
   "dependencies": {},
   "devDependencies": {}
 }

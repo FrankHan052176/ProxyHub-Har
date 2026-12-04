@@ -1,11 +1,16 @@
+import common from '@ohos.app.ability.common';
+import OpenLinkOptions from '@ohos.app.ability.OpenLinkOptions';
 import { BusinessError } from '@ohos.base';
 import dataShare from '@ohos.data.dataShare';
 import hilog from '@ohos.hilog';
+import socket from '@ohos.net.socket';
 
 const LOG_DOMAIN: number = 0x1235;
 const LOG_TAG: string = 'ProxyHubDiscovery';
 
 export const DEFAULT_HUB_BUNDLE_NAME: string = 'top.frankhan.proxyhub';
+export const DEFAULT_HUB_LAUNCH_URI: string = 'proxyhub://open';
+export const META_PATH: string = 'proxyhub/meta';
 export const ENDPOINT_PATH: string = 'proxyhub/endpoint';
 
 export type DiscoveryMethod = 'datashare_direct';
@@ -26,8 +31,59 @@ export interface DiscoveredHubEndpoint {
   endpointUri: string;
 }
 
+export interface ProxyHubStatus {
+  /** Whether ProxyHub is installed on the device (via static crossAppSharedConfig or live endpoint). */
+  installed: boolean;
+  /** Whether ProxyHub has published a live control endpoint. */
+  running: boolean;
+  /** Target ProxyHub bundleName that was queried. */
+  hubBundleName: string;
+  /** Deep Link URI used to launch ProxyHub. */
+  launchUri: string;
+  /** Live WebSocket endpoint if ProxyHub is running. */
+  endpoint?: DiscoveredHubEndpoint;
+}
+
+export interface OpenProxyHubOptions {
+  /** Target ProxyHub bundleName. Default: 'top.frankhan.proxyhub'. */
+  hubBundleName?: string;
+  /** Request ProxyHub to start the VPN tunnel immediately after opening. Default: false. */
+  autoStartVpn?: boolean;
+  /** Suppress the system "no app available" dialog if ProxyHub is not installed. Default: false. */
+  hideFailureTipDialog?: boolean;
+  /**
+   * Optional timeout in ms to wait for ProxyHub's control endpoint to become ready after launching.
+   * Default: 0 (return immediately after triggering openLink).
+   */
+  waitReadyTimeoutMs?: number;
+}
+
+export function buildMetaUri(hubBundleName: string): string {
+  return `datashareproxy://${hubBundleName}/${META_PATH}`;
+}
+
 export function buildEndpointUri(hubBundleName: string): string {
   return `datashareproxy://${hubBundleName}/${ENDPOINT_PATH}`;
+}
+
+function normalizeHubBundle(options?: DiscoveryOptions): string {
+  return options?.hubBundleName !== undefined && options.hubBundleName.trim().length > 0
+    ? options.hubBundleName.trim() : DEFAULT_HUB_BUNDLE_NAME;
+}
+
+function parseMetaLaunchUri(raw: string | number | boolean | undefined): string {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return DEFAULT_HUB_LAUNCH_URI;
+  }
+  try {
+    const obj: Record<string, Object> = JSON.parse(raw) as Record<string, Object>;
+    const scheme: Object | undefined = obj['scheme'];
+    if (typeof scheme === 'string' && scheme.trim().length > 0) {
+      return scheme.trim();
+    }
+  } catch (_ignored) {
+  }
+  return DEFAULT_HUB_LAUNCH_URI;
 }
 
 function parseEndpointValue(
@@ -64,13 +120,143 @@ function parseEndpointValue(
   }
 }
 
+async function probeEndpointAlive(host: string, port: number, timeoutMs: number): Promise<boolean> {
+  if (port <= 0 || port > 65535) {
+    return false;
+  }
+  const tcp: socket.TCPSocket = socket.constructTCPSocketInstance();
+  try {
+    await tcp.connect({
+      address: {
+        address: host,
+        port: port,
+        family: 1
+      },
+      timeout: timeoutMs
+    });
+    return true;
+  } catch (_ignored) {
+    return false;
+  } finally {
+    try {
+      await tcp.close();
+    } catch (_closeErr) {
+    }
+  }
+}
+
+/**
+ * Checks whether ProxyHub is installed and whether its control gateway is currently running.
+ * Never throws on "not installed" or "not running"; requires zero extra permissions or querySchemes.
+ * Verifies loopback TCP reachability on the published endpoint so stale ports from killed processes
+ * are accurately reported as `running: false`.
+ */
+export async function checkProxyHub(options?: DiscoveryOptions): Promise<ProxyHubStatus> {
+  const hubBundle: string = normalizeHubBundle(options);
+  const metaUri: string = buildMetaUri(hubBundle);
+  const endpointUri: string = buildEndpointUri(hubBundle);
+  const config: dataShare.DataProxyConfig = {
+    type: dataShare.DataProxyType.SHARED_CONFIG
+  };
+
+  let installed: boolean = false;
+  let launchUri: string = DEFAULT_HUB_LAUNCH_URI;
+  let endpoint: DiscoveredHubEndpoint | undefined = undefined;
+
+  try {
+    const handle: dataShare.DataProxyHandle = await dataShare.createDataProxyHandle();
+    const results: dataShare.DataProxyGetResult[] = await handle.get([metaUri, endpointUri], config);
+    for (let i: number = 0; i < results.length; i++) {
+      const item: dataShare.DataProxyGetResult = results[i];
+      if (item.uri === metaUri && item.result === dataShare.DataProxyErrorCode.SUCCESS) {
+        installed = true;
+        launchUri = parseMetaLaunchUri(item.value);
+      } else if (item.uri === endpointUri && item.result === dataShare.DataProxyErrorCode.SUCCESS) {
+        const parsed: DiscoveredHubEndpoint | undefined = parseEndpointValue(item.value, hubBundle, endpointUri);
+        if (parsed !== undefined) {
+          endpoint = parsed;
+          installed = true;
+        }
+      }
+    }
+  } catch (error) {
+    const err: BusinessError = error as BusinessError;
+    hilog.warn(LOG_DOMAIN, LOG_TAG, 'checkProxyHub warn %{public}d %{public}s',
+      typeof err.code === 'number' ? err.code : -1, err.message || String(error));
+  }
+
+  let liveEndpoint: DiscoveredHubEndpoint | undefined = undefined;
+  if (endpoint !== undefined) {
+    const alive: boolean = await probeEndpointAlive(endpoint.host, endpoint.port, 300);
+    if (alive) {
+      liveEndpoint = endpoint;
+    }
+  }
+
+  return {
+    installed: installed,
+    running: liveEndpoint !== undefined,
+    hubBundleName: hubBundle,
+    launchUri: launchUri,
+    endpoint: liveEndpoint
+  };
+}
+
+/**
+ * Launches ProxyHub via its Deep Link (`proxyhub://open`), optionally requesting VPN startup
+ * and waiting until its DataShare control endpoint becomes ready.
+ */
+export async function openProxyHub(
+  context: common.UIAbilityContext,
+  options?: OpenProxyHubOptions
+): Promise<ProxyHubStatus> {
+  const hubBundle: string = normalizeHubBundle({ hubBundleName: options?.hubBundleName });
+  const initialStatus: ProxyHubStatus = await checkProxyHub({ hubBundleName: hubBundle });
+  const baseUri: string = initialStatus.launchUri.length > 0 ? initialStatus.launchUri : DEFAULT_HUB_LAUNCH_URI;
+  const link: string = options?.autoStartVpn === true
+    ? `${baseUri}${baseUri.indexOf('?') >= 0 ? '&' : '?'}action=startVpn`
+    : baseUri;
+
+  const linkOptions: OpenLinkOptions = {
+    appLinkingOnly: false,
+    hideFailureTipDialog: options?.hideFailureTipDialog === true
+  };
+  if (options?.autoStartVpn === true) {
+    linkOptions.parameters = { 'action': 'startVpn' };
+  }
+
+  await context.openLink(link, linkOptions);
+
+  const waitMs: number = options?.waitReadyTimeoutMs !== undefined && options.waitReadyTimeoutMs > 0
+    ? Math.floor(options.waitReadyTimeoutMs) : 0;
+  if (waitMs <= 0) {
+    return await checkProxyHub({ hubBundleName: hubBundle });
+  }
+
+  const deadline: number = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    const latest: ProxyHubStatus = await checkProxyHub({ hubBundleName: hubBundle });
+    if (latest.running) {
+      return latest;
+    }
+    const remaining: number = deadline - Date.now();
+    if (remaining <= 0) {
+      break;
+    }
+    const sleepMs: number = Math.min(250, remaining);
+    await new Promise<void>((resolve): void => {
+      setTimeout((): void => resolve(), sleepMs);
+    });
+  }
+  return await checkProxyHub({ hubBundleName: hubBundle });
+}
+
 /**
  * Discovers ProxyHub's live loopback WebSocket port via HarmonyOS 26+ DataShare (SHARED_CONFIG, allowList=['all']).
  * Requires zero extra permissions and zero hardcoded port numbers in third-party apps.
  */
 export async function discoverProxyHubEndpoint(options?: DiscoveryOptions): Promise<DiscoveredHubEndpoint> {
-  const hubBundle: string = options?.hubBundleName !== undefined && options.hubBundleName.trim().length > 0
-    ? options.hubBundleName.trim() : DEFAULT_HUB_BUNDLE_NAME;
+  const hubBundle: string = normalizeHubBundle(options);
   const endpointUri: string = buildEndpointUri(hubBundle);
   const config: dataShare.DataProxyConfig = {
     type: dataShare.DataProxyType.SHARED_CONFIG
@@ -121,8 +307,7 @@ export async function watchProxyHubEndpoint(
   onUpdate: (endpoint: DiscoveredHubEndpoint) => void,
   options?: DiscoveryOptions
 ): Promise<() => void> {
-  const hubBundle: string = options?.hubBundleName !== undefined && options.hubBundleName.trim().length > 0
-    ? options.hubBundleName.trim() : DEFAULT_HUB_BUNDLE_NAME;
+  const hubBundle: string = normalizeHubBundle(options);
   const endpointUri: string = buildEndpointUri(hubBundle);
   const config: dataShare.DataProxyConfig = {
     type: dataShare.DataProxyType.SHARED_CONFIG
